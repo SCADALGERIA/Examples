@@ -1,339 +1,213 @@
 # C++ · ESP32 / ESP-IDF Direct Firmware
 
-🎯 **Target:** ESP32 · ESP-IDF 6.1 · C++  
+🎯 **Target:** ESP32 · ESP-IDF 6.1 · C++17
 📄 **Companion source:** [`main.cpp`](main.cpp)
 
-📘 **Start here:** [SCADALGERIA Quick Start](https://github.com/Belalia-Industries/SCADALGERIA-Launch-Site/blob/main/docs/en/quick-start.mdx)
+📘 **Start here:** [SCADALGERIA Quick Start](https://scadalgeria.com) · shared contract in the [repository README](../../README.md)
+
+Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#what-scadalgeria-does-with-each-message).
+
+> ℹ️ This is a single-file protocol + GPIO reference, not a complete ESP-IDF project. Wi-Fi/Ethernet bring-up, OTA, watchdogs and production secret provisioning belong to the surrounding firmware.
 
 ## 🚦 What the snippet demonstrates
 
 ```text
-local digital input di.input1
-        ↓
-encrypted MQTT telemetry
-        ↓
-SCADALGERIA platform
-        ↓
-encrypted do.output1 command
-        ↓
-validate + deduplicate + write local digital output
-        ↓
-encrypted command result
+GPIO4 switch ──► di.input1 ──► telemetry (on change + heartbeat) ──► SCADALGERIA
+GPIO18 output ◄── do.output1 ◄── command ◄───────────────────────── SCADALGERIA
+                       │
+                       └──► command result ─────────────────────────► SCADALGERIA
 ```
 
-The file is intentionally a protocol/device-I/O snippet rather than a complete build project. Build manifests, Wi-Fi provisioning UI, service management, OTA, watchdog policy, and production secret provisioning belong in the surrounding application.
+Transport: MQTT **3.1.1** over **TLS 1.2+** (MQTTS), trusting only the CA copied from SCADALGERIA, with hostname verification. Payloads: MessagePack **packet v2** `[2, Sequence, TransmitTimestampUnixMs, Body]`.
 
-## 🧩 Source walkthrough
+## ▶️ Build and flash it
 
-Every source file deliberately follows the same nine-stage layout so you can move between languages without relearning the integration structure:
+### Prepare SCADALGERIA
 
-1. **Imports** — runtime, MQTT, MessagePack, cryptography, and GPIO dependencies.
-2. **Connection Copy JSON + API-key secret** — parse the non-secret copied configuration, validate it, generate the active-session ClientId, and load the secret separately.
-3. **Local digital I/O** — read `di.input1` and write `do.output1`.
-4. **Durable device state** — replay `Seq` and command-result deduplication state.
-5. **Authentication cryptography + session state** — challenge proof, HKDF session key, and reconnect invalidation.
-6. **MessagePack DTOs + AES-GCM envelope** — byte-for-byte SCADALGERIA wire helpers.
-7. **MQTT helpers + authentication + telemetry** — challenge promotion and encrypted input publication.
-8. **Command validation + local actuation + result** — decrypt, validate, deduplicate, actuate, and publish the cached result.
-9. **MQTT lifecycle + reconnect** — MQTT 3.1.1 setup, reconnect behavior, re-authentication, and main loop.
-
-The examples are intentionally **readable rather than code-golfed**. Small helpers and explanatory comments are retained where they make a protocol invariant, safety rule, or recovery rule easier to audit.
-
-## 🧭 SCADALGERIA Direct Firmware wire contract
-
-| Item | Required value |
+| | Step |
 |---|---|
-| Broker | `mqtt.broker.host` from the copied JSON |
-| Port / transport | `mqtt.broker.port` + `mqtt.broker.transport` from the copied JSON |
-| MQTT | **3.1.1** only |
-| Session | `CleanSession=true` |
-| QoS | `1` for auth, telemetry, commands, results |
-| MQTT password | Empty — **never put the API-key token here** |
-| Authentication | HMAC-SHA256 challenge/response |
-| Session key | HKDF-SHA256, info `SCADA-ENC-v1`, 32 bytes |
-| Payload encryption | AES-256-GCM, random 12-byte nonce, 16-byte tag |
-| AAD | `UInt64BE(Seq) || UInt64BE(TsUnixMs)` |
-| Serialization | MessagePack positional arrays matching numeric `[Key(n)]` DTOs |
+| <img src="../../docs/icons/connections.svg" width="20" alt="Connections"> | **Project → Connections → Add connection**: create a Direct Firmware connection. |
+| <img src="../../docs/icons/tags.svg" width="20" alt="Tags"> | **Tags**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output) on that connection. |
+| <img src="../../docs/icons/api-keys.svg" width="20" alt="API Keys"> | **Access → API Keys → Create API key**: pick the connection and the scopes **Send telemetry**, **Read commands** and **Acknowledge commands**. Keep the secret safe. |
+| <img src="../../docs/icons/copy-firmware.svg" width="20" alt="Copy firmware configuration"> | **Connections → your connection → Copy firmware configuration → Download JSON**, and put `scadalgeria-firmware.json` where the snippet expects it. |
 
-The Direct Firmware MQTT endpoint is plain TCP. AES-GCM protects the application payload, **not** MQTT metadata. For production deployments, restrict TCP 1883 to approved client networks or place the MQTT path inside an approved private tunnel/VPN. Do not assume `8883`/MQTTS is currently available.
+### Build and flash
 
-### Public provisioning workflow: Copy JSON + separate API key
+1. Save the downloaded file as `data/scadalgeria-firmware.json` in your project.
+2. Create the project and add the two registry components (ESP-IDF 6 no longer ships ESP-MQTT and cJSON in `components/`):
 
-Start with the **[SCADALGERIA Quick Start](https://github.com/Belalia-Industries/SCADALGERIA-Launch-Site/blob/main/docs/en/quick-start.mdx)**, then provision this example as follows:
-
-1. Create the Direct Firmware Connection and define the two tags used by this example: `di.input1` as a Boolean **Input** and `do.output1` as a Boolean **Output**.
-2. Create one source-bound API key for that Connection. The full bidirectional example needs these scopes:
-
-```json
-{
-  "scopes": [
-    "connections:read",
-    "ingest:write",
-    "commands:read",
-    "commands:ack"
-  ]
-}
+```bash
+idf.py create-project scadalgeria_device && cd scadalgeria_device
+rm main/scadalgeria_device.c
+cp /path/to/Examples/CPP/ESP32-ESP-IDF/main.cpp main/scadalgeria_device.cpp
+idf.py add-dependency "espressif/mqtt^1.2.0"
+idf.py add-dependency "espressif/cjson^1.7.19"
+idf.py set-target esp32
 ```
 
-3. In the Connection actions, choose **Copy firmware configuration → Copy JSON**.
-4. Save that non-secret JSON unchanged as `scadalgeria-connection.json` (or the target-specific path documented below).
-5. Supply the **full API-key secret separately**. Never add it to the copied JSON, source control, logs, MQTT password, or screenshots. The secret must belong to the API key identified by the copied `identity.keyId`; a secret from another key will not authenticate this manifest.
+3. Add a SPIFFS partition and flash the JSON into it. `partitions.csv` (select it with `idf.py menuconfig` → Partition Table → Custom):
 
-The copied document is the configuration authority. The examples read these fields directly rather than asking you to manually copy broker/topic/identity constants into source code:
+```csv
+# Name,   Type, SubType, Offset,  Size
+nvs,      data, nvs,     0x9000,  0x6000
+phy_init, data, phy,     0xf000,  0x1000
+factory,  app,  factory, 0x10000, 0x180000
+spiffs,   data, spiffs,  ,        0x40000
+```
 
-> 🔒 **Configuration privacy:** The copied JSON intentionally contains no API-key secret, but it can contain environment-specific identifiers, tag names, and connection metadata. Do not publish a real production copy. The JSON shown in this repository uses placeholders only.
+   and in `main/CMakeLists.txt` change `SRCS` to `scadalgeria_device.cpp`, then after `idf_component_register(...)` add:
+
+```cmake
+spiffs_create_partition_image(spiffs ../data FLASH_IN_PROJECT)
+```
+
+   The file is then readable at **`/spiffs/scadalgeria-firmware.json`**.
+
+4. Provision the API-key secret into NVS (namespace `scada_secret`, string key `api_key`). The secret is the MQTT CONNECT password; never put it in the JSON, the source or git:
+
+```bash
+cat > nvs_secret.csv <<'EOF'
+key,type,encoding,value
+scada_secret,namespace,,
+api_key,data,string,<full API-key secret>
+EOF
+python $IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py generate nvs_secret.csv nvs_secret.bin 0x6000
+idf.py -p PORT flash
+python $IDF_PATH/components/partition_table/parttool.py --port PORT write_partition --partition-name=nvs --input nvs_secret.bin
+rm nvs_secret.csv nvs_secret.bin
+```
+
+   Writing the generated image replaces the whole NVS partition (stored Wi-Fi credentials included). Production devices should use encrypted NVS and their own provisioning flow.
+
+5. Start Wi-Fi before the client runs. For a bench test, the ESP-IDF example helper is enough: add `set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)` to the top-level `CMakeLists.txt`, set the SSID in menuconfig, and call `esp_netif_init()`, `esp_event_loop_create_default()` and `example_connect()` at the start of `app_main()` (include `protocol_examples_common.h`).
+6. `idf.py -p PORT flash monitor` and look for `Session ready: telemetry and commands enabled`.
+
+The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (~2 KB), so the snippet reads files up to 32 KB and keeps the CA in a 4 KB static buffer:
 
 ```json
 {
-  "schema": "scadalgeria.direct-firmware.connection",
-  "schemaVersion": 1,
-  "connection": {
-    "sourceId": "...",
-    "enabled": true
-  },
-  "identity": {
-    "keyId": "..."
-  },
+  "schema": "scadalgeria.direct-firmware.provisioning",
+  "schemaVersion": 3,
   "mqtt": {
-    "protocol": "3.1.1",
-    "cleanSession": true,
-    "broker": {
-      "host": "...",
-      "port": 1883,
-      "transport": "tcp"
-    },
-    "clientIdRequirement": "unique-per-active-session",
-    "username": "...",
+    "host": "mqtt.scadalgeria.com",
+    "port": 8883,
+    "caCertificatePem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+    "username": "<copied>",
     "topics": {
-      "authenticationChallenge": ".../{clientId}/auth/challenge",
-      "authenticationResponse": ".../{clientId}/auth/response",
-      "telemetry": ".../tags",
-      "commands": ".../commands",
-      "commandResults": ".../commands/result"
-    },
-    "qos": {
-      "telemetry": 1,
-      "commands": 1,
-      "commandResults": 1
+      "telemetry": "<copied>",
+      "commands": "<copied>",
+      "commandResults": "<copied>"
     }
   },
-  "authentication": { "scheme": "HMAC-SHA256" },
-  "encryption": {
-    "scheme": "AES-256-GCM",
-    "sessionKeyDerivation": {
-      "algorithm": "HKDF-SHA256",
-      "info": "SCADA-ENC-v1"
-    }
+  "telemetryPolicy": {
+    "sustainedBatchesPerSecond": 1,
+    "burstCapacity": 3,
+    "maxOrdinaryFramesPerBatch": 50,
+    "heartbeatTimeoutSeconds": 60
   },
   "tags": [
     { "address": "di.input1", "dataType": "Boolean", "direction": "Input" },
     { "address": "do.output1", "dataType": "Boolean", "direction": "Output" }
-  ],
-  "secrets": {
-    "apiKeySecretIncluded": false
-  }
+  ]
 }
 ```
 
-> 🔐 **Configuration is not the credential.** The copied JSON contains the key **ID**, username, topics, protocol/policy metadata, and tags, but not the API-key **secret**. The secret is the HMAC/HKDF root key and remains a separate provisioning input.
-
-### Client ID and authentication topics
-
-The copied configuration intentionally contains authentication topic **templates** with `{clientId}` and declares `clientIdRequirement: "unique-per-active-session"`.
-
-Each example therefore:
+## ✅ Expected output
 
 ```text
-1. generates one cryptographically random ClientId for the running client instance;
-2. replaces exactly one {clientId} placeholder in authenticationChallenge;
-3. replaces exactly one {clientId} placeholder in authenticationResponse;
-4. uses telemetry, commands, and commandResults exactly as copied;
-5. never reconstructs tenant/project/source topic paths itself.
+MQTTS connected as <ClientId>; subscribing to commands
+Session ready: telemetry and commands enabled
+Telemetry sent: di.input1=0
+Command applied: do.output1=1
+Command rejected: Command expired
 ```
 
-A reconnect by the same running client may reuse its generated ClientId; two simultaneously active clients must not share a ClientId.
+ESP-IDF adds its usual log prefix to each line.
 
-### Storage used by this ESP-IDF C++ snippet
+- `Telemetry sent` appears when the input changes and at every heartbeat; `di.input1` follows the switch in SCADALGERIA.
+- Writing `do.output1` in SCADALGERIA switches the output, logs `Command applied`, and the command shows as succeeded.
+- A command the device refuses logs `Command rejected: <reason>` and shows as failed in SCADALGERIA with that reason.
 
-- Copy JSON: `/spiffs/scadalgeria-connection.json`
-- API-key secret: NVS namespace `scada_secret`, string key `api_key`
-- The example parses the JSON with ESP-IDF's bundled cJSON and keeps the secret outside the JSON.
+## 🩺 Troubleshooting
 
-## 🔐 Authentication and encryption, byte-for-byte
-
-Challenge payload:
-
-```text
-[ ServerNonce:bin16, ExpiresAtUnixMs:int64 ]
-```
-
-Proof:
-
-```text
-ClientNonce = CSPRNG(16)
-Auth = HMAC-SHA256(
-    key     = UTF8(fullApiKeyToken),
-    message = ServerNonce || ClientNonce || UTF8(ClientId)
-)
-```
-
-Response payload:
-
-```text
-[ ClientNonce:bin16, Auth:bin32 ]
-```
-
-Session key:
-
-```text
-HKDF-SHA256(
-    IKM    = UTF8(fullApiKeyToken),
-    salt   = ServerNonce || ClientNonce,
-    info   = UTF8("SCADA-ENC-v1"),
-    length = 32
-)
-```
-
-Encrypted envelope:
-
-```text
-[ KeyId, Nonce:bin12, Ciphertext:bin, GcmTag:bin16, Seq:uint64, TsUnixMs:uint64 ]
-```
-
-Use a **fresh cryptographically random 12-byte GCM nonce** for every envelope. Never reuse a `(session key, nonce)` pair. `Seq` is a different control: it is the monotonically increasing device→platform replay sequence and must survive reconnects/reboots/power loss.
-
-## 📡 Payloads used by this example
-
-Digital input telemetry is sent as numeric `0.0` / `1.0` with Good quality:
-
-```text
-TagFrameBatchDto = [ Frames, TraceId|null, 1 ]
-TagFrameDto      = [ "di.input1", ValNum, null, 0, 192 ]
-```
-
-`TsUnixMs=0` inside the tag frame asks the platform to stamp capture time for Direct Firmware. The **outer envelope timestamp must still be current UTC milliseconds**.
-
-The output command is expected on `do.output1`:
-
-```text
-CommandDto = [
-  Id, TagAddress, Value, Timestamp, ExpiryEpochSeconds,
-  LeasedUntil|null, TraceId|null,
-  RequiresConfirmation, Confirmed, 2
-]
-```
-
-The snippet rejects expired/unconfirmed/unsupported commands, writes only `0` or `1`, and sends:
-
-```text
-CommandResultDto = [ CommandId, Success, ErrorMessage|null, Data|null, 1 ]
-```
-
-The same command `Id` can be delivered more than once. This example caches a final result so ordinary redelivery is answered without repeating the handler. The demonstrated output is an **idempotent set-state operation** (`0`/`1`). For a non-idempotent physical action, a result cache alone cannot guarantee exactly-once behavior across a power loss between actuation and persistence; use a durable command journal/state machine and reconcile an incomplete operation before accepting redelivery.
-
-## ⚠️ Warnings: Platform rejection / abuse rules to design around
-
-| Bad client behavior | Expected consequence |
+| What you see | What to check |
 |---|---|
-| MQTT 5, `CleanSession=false`, malformed canonical identity | CONNECT rejection |
-| Subscribing to command/wildcard topics before auth | subscription rejection / disconnect |
-| Invalid, expired, revoked, wrong-source key | authorization failure |
-| Wrong HMAC proof / malformed auth response / expired challenge | auth failure / disconnect |
-| Wrong tenant/project/source topic | source-identity ACL violation |
-| Wrong envelope `KeyId`, bad GCM tag, malformed envelope | crypto rejection; repeated abuse can disconnect |
-| Reset/replayed `Seq` or stale outer timestamp | replay/stale drop |
-| Unknown tag, duplicate address, invalid quality/type/range, reserved `$sys.*` | atomic telemetry batch rejection |
-| Sustained rate/burst excess | rate-limit drops, then abuse disconnect/cooldown |
-| Tight reconnect loop | avoid; use exponential backoff + jitter |
+| `CONNECT rejected` (return code 4 or 5) and the client stops | The API-key secret is complete and not revoked, the key is for this connection, and it has the three scopes. Restart after fixing it. |
+| `Command subscription refused` | The API key needs the **Read commands** scope. |
+| TLS or certificate errors, connection attempts that keep failing | The device clock is synchronized, `scadalgeria-firmware.json` is the unmodified download for this connection, and outbound TCP 8883 to `mqtt.scadalgeria.com` is allowed. |
+| `Reconnecting in …` / `Retrying in …` | Normal after a network drop or while the server is busy: the client retries by itself, waiting up to 60 s. |
+| `Command rejected: Command expired` | The command arrived after its expiry: check the device clock and the connection quality. |
+| `Command rejected: Command requires operator confirmation` | Confirm the command in SCADALGERIA. |
+| `Command rejected: Unsupported command address` | The command targets a tag other than `do.output1`. |
+| `Telemetry sent` but the tag does not change | `di.input1` exists on this connection as Boolean **Input**, and only one client runs per connection. |
+| The client stops at startup with a configuration error | The file is missing, in the wrong place or edited: download it again. |
+| Stuck at `Waiting for SNTP time synchronization...` | Wi-Fi is connected and an NTP server is reachable. |
 
-A local MQTT `publish()`/PUBACK only proves MQTT transport progress. It does **not** prove the platform accepted the telemetry semantically. Use platform readback/observability when validating an integration.
+## 🧩 Source walkthrough
 
+1. **Imports** — ESP-IDF components plus the registry ESP-MQTT and cJSON components; no MessagePack library.
+2. **Copied configuration + secret** (`ScadaConfig` namespace) — parse and validate the v3 JSON once (schema, port ≠ 1883, CA present, the two tags); keep only host/port (as an `mqtts://` URI), CA, username, three topics and the policy numbers in static buffers; read the secret from NVS; create `scada-<16 hex>` as ClientId.
+3. **Local digital I/O** (`DigitalIo`) — GPIO4 input with pull-up (active-low), GPIO18 output, OFF at boot.
+4. **Sequence + result cache** (`SequenceGenerator`, `CommandResultCache`) — `seq = max(lastSeq + 1, unixMs)` under a spinlock, no flash writes; 64-entry command-result cache: fixed ring + 128-slot open-addressing index, O(1) lookup/insert/evict, no heap.
+5. **TLS + MQTT session** — `broker.address.uri`, `broker.verification.certificate` (CA from memory, hostname checked), username + password = secret, MQTT 3.1.1, clean session, keep-alive 60 s, auto-reconnect disabled so STEP 9 controls backoff.
+6. **Packet codec** (`MessagePackWriter`, `MessagePackReader`) — a small MessagePack writer/reader for the fixed shapes: static buffers, no allocation, ValNum always float64, the command Timestamp extension (fixext4/fixext8/ext8-12) and any scalar Value are accepted and skipped.
+7. **Telemetry** (`TokenBucket`) — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, integer token bucket from the copied policy, a single "pending" flag instead of a queue.
+8. **Commands** — decode → dedupe by Id (cached result re-sent with a new sequence, no actuation) → validate (10 fields, schema 2, address, expiry, confirmation, 0/1 value) → actuate → cache → result.
+9. **Lifecycle** — SNTP wait, subscribe after CONNACK, session ready only when the SUBACK grants QoS 1; CONNACK 4/5 or a refused subscription stop the client; other failures reconnect after 1 → 60 s with up to 50 % jitter.
+
+Commands are handled in the ESP-MQTT task; telemetry runs in the `scadalgeria` task. Only the sequence counter is shared, and it is guarded by a spinlock. Session flags are `std::atomic<bool>`.
 
 ## 📦 Runtime and package versions
 
-| Component | Version | Official documentation |
+| Component | Version | Documentation |
 |---|---:|---|
-| ESP-IDF | **v6.1** | [ESP-IDF v6.1 docs](https://docs.espressif.com/projects/esp-idf/en/v6.1/) · [release](https://github.com/espressif/esp-idf/releases/tag/v6.1) |
-| ESP-MQTT | bundled with ESP-IDF 6.1 | [ESP-MQTT API](https://docs.espressif.com/projects/esp-idf/en/v6.1/api-reference/protocols/mqtt.html) |
-| mbedTLS | bundled with ESP-IDF 6.1 | [ESP-IDF mbedTLS](https://docs.espressif.com/projects/esp-idf/en/v6.1/api-reference/protocols/mbedtls.html) |
-| cJSON + SPIFFS + NVS | bundled with ESP-IDF 6.1 | [cJSON component](https://docs.espressif.com/projects/esp-idf/en/v6.1/api-reference/protocols/index.html) · [SPIFFS](https://docs.espressif.com/projects/esp-idf/en/v6.1/api-reference/storage/spiffs.html) |
-| msgpack-c C API (used from C++) | **7.0.2** | [msgpack-c releases](https://github.com/msgpack/msgpack-c/releases/tag/c-7.0.2) |
+| ESP-IDF | **v6.1** | [docs](https://docs.espressif.com/projects/esp-idf/en/v6.1/) · [release](https://github.com/espressif/esp-idf/releases/tag/v6.1) |
+| ESP-MQTT (`espressif/mqtt`) | **1.2.0** | [registry](https://components.espressif.com/components/espressif/mqtt) · [source](https://github.com/espressif/esp-mqtt) |
+| cJSON (`espressif/cjson`) | **1.7.19~2** | [registry](https://components.espressif.com/components/espressif/cjson) |
+| mbedTLS, NVS, SPIFFS, SNTP, GPIO, RNG | bundled with ESP-IDF 6.1 | [API reference](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32/api-reference/index.html) |
 
-The source assumes `msgpack-c` is added as an ESP-IDF component and uses ESP-IDF's bundled ESP-MQTT, NVS, GPIO, RNG and mbedTLS facilities. The file intentionally omits `CMakeLists.txt`, `idf_component.yml`, Wi-Fi provisioning and project metadata.
+ESP-MQTT and cJSON come from the ESP-IDF component registry (ESP-IDF 6.x no longer ships them under `components/`). No MessagePack library is needed: the small writer/reader in STEP 6 encodes the fixed packet shapes into static buffers and decodes commands in place, and TLS is handled by ESP-MQTT/ESP-TLS.
 
-## 🧩 Package APIs used by the snippet
-
-The following signatures are the concrete API shapes used by this example (or the small adapter contract the snippet defines when a package does not provide a SCADALGERIA-specific helper).
+## 🧩 Package APIs used
 
 ```cpp
-cJSON_Parse(json_text) -> cJSON*
-cJSON_GetObjectItemCaseSensitive(object, name) -> cJSON*
-esp_vfs_spiffs_register(const esp_vfs_spiffs_conf_t*)
-nvs_get_str(handle, "api_key", buffer, &length)
-esp_mqtt_client_init(const esp_mqtt_client_config_t *config) -> esp_mqtt_client_handle_t
-esp_mqtt_client_start(client)
-esp_mqtt_client_subscribe(client, topic, qos) -> int message_id (<0 on local failure)
-MQTT_EVENT_SUBSCRIBED: event->data contains SUBACK code(s); for this command subscription require data_len==1 and data[0]==0x01
-esp_mqtt_client_publish(client, topic, data, len, qos, retain)
+cJSON_ParseWithLength(text, length) -> cJSON*;  cJSON_GetObjectItemCaseSensitive(object, name)
+esp_vfs_spiffs_register(&(esp_vfs_spiffs_conf_t){ .base_path = "/spiffs", ... })
+nvs_open("scada_secret", NVS_READONLY, &handle);  nvs_get_str(handle, "api_key", buffer, &length)
+esp_netif_sntp_init(&ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org"));  esp_netif_sntp_sync_wait(ticks)
 
-nvs_open(namespace, NVS_READWRITE, &handle)
-nvs_get_u64(handle, key, &value)
-nvs_set_u64(handle, key, value); nvs_commit(handle)
+esp_mqtt_client_config_t config{};  // fields set one by one in CreateMqttClient():
+{
+    .broker.address.uri = "mqtts://host:port",
+    .broker.verification.certificate = ca_pem,          // NUL-terminated PEM, kept alive by the app
+    .broker.verification.skip_cert_common_name_check = false,
+    .credentials.client_id / .username / .authentication.password,
+    .session.protocol_ver = MQTT_PROTOCOL_V_3_1_1, .session.disable_clean_session = false, .session.keepalive = 60,
+    .network.disable_auto_reconnect = true }
+esp_mqtt_client_init(&config) / esp_mqtt_client_register_event(client, MQTT_EVENT_ANY, handler, nullptr) / esp_mqtt_client_start(client)
+esp_mqtt_client_subscribe_single(client, topic, 1) -> msg_id
+MQTT_EVENT_SUBSCRIBED: event->data = SUBACK return codes (require data_len == 1 && data[0] == 0x01)
+MQTT_EVENT_ERROR: error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED, error_handle->connect_return_code
+MQTT_EVENT_DATA: topic/topic_len, data/data_len, current_data_offset/total_data_len (fragments)
+esp_mqtt_client_publish(client, topic, data, len, 1, 0) -> msg_id (< 0 on failure)
+esp_mqtt_client_reconnect(client)   // only while waiting to reconnect
+esp_mqtt_client_stop(client)        // never from the event handler
 
-gpio_config(const gpio_config_t *cfg)
-gpio_get_level(gpio_num_t gpio_num) -> int
-gpio_set_level(gpio_num_t gpio_num, uint32_t level)
-
-esp_fill_random(void *buf, size_t len)
-int mbedtls_md_hmac(const mbedtls_md_info_t *md_info, const unsigned char *key, size_t keylen,
-                    const unsigned char *input, size_t ilen, unsigned char *output);
-int mbedtls_hkdf(const mbedtls_md_info_t *md, const unsigned char *salt, size_t salt_len,
-                 const unsigned char *ikm, size_t ikm_len, const unsigned char *info, size_t info_len,
-                 unsigned char *okm, size_t okm_len);
-int mbedtls_gcm_crypt_and_tag(mbedtls_gcm_context *ctx, int mode, size_t length,
-                              const unsigned char *iv, size_t iv_len, const unsigned char *add, size_t add_len,
-                              const unsigned char *input, unsigned char *output, size_t tag_len, unsigned char *tag);
-int msgpack_pack_array(msgpack_packer *pk, size_t n);
-msgpack_unpack_return msgpack_unpack_next(msgpack_unpacked *result, const char *data, size_t len, size_t *off);
+gpio_config(&cfg); gpio_get_level(GPIO_NUM_4); gpio_set_level(GPIO_NUM_18, level)
+esp_fill_random(buf, len); esp_random(); esp_timer_get_time()
 ```
 
 ## 🔌 Digital I/O target
 
-ESP32: GPIO **4** input using the internal pull-up, switch to GND, active-low; GPIO **18** output. A pressed/closed input is published as `di.input1=1`. Use GPIO18 only for an LED/resistor or a properly isolated/level-shifted interface.
-
-
-
-## ✅ Recommended device flow
-
-```text
-1. Load Connection Copy JSON + separately protected API key
-2. Restore durable outgoing Seq and command-result cache
-3. Connect MQTT 3.1.1 with CleanSession=true
-4. Subscribe ONLY to authChallenge at QoS 1
-5. Validate challenge expiry
-6. Create ClientNonce + HMAC proof; derive session key
-7. Publish authResponse at QoS 1
-8. Subscribe to exact commands topic at QoS 1
-9. Read di.input1 and publish encrypted telemetry
-10. On command: validate schema/address/expiry/confirmation
-11. Return cached result if command ID was already executed
-12. Otherwise write do.output1 once, durably remember result, publish result
-13. On reconnect: discard session key, repeat auth; DO NOT reset Seq
-```
-
+ESP32: GPIO **4** input using the internal pull-up, switch to GND, active-low; GPIO **18** output, OFF at boot. A pressed/closed input is published as `di.input1=1`. Use GPIO18 only for an LED with resistor or a properly isolated/level-shifted interface. Never connect field voltage, relay coils, contactors or motors directly to ESP32 GPIO.
 
 ## 🛡️ Production remarks
 
-- ⚠️ The single-file source uses `abort()` for some fatal setup/protocol assertions so the wire path stays readable. In production, **do not reboot-loop on malformed remote input**: keep outputs fail-safe, record a bounded diagnostic, close/re-authenticate as appropriate, and apply exponential backoff.
-- Store the root API token in the strongest secret storage available on the target; never log it, put it in MQTT topics, telemetry, URLs, crash dumps, or the MQTT password.
-- Persist `Seq` **before** using it for a new logical device→platform message. Skipping a number after a crash is safe; reusing a number is not.
-- On **every MQTT reconnect**, clear the authenticated flag and old session key, repeat challenge authentication, and derive a new session key; never reuse ciphertext or a previous session key across sessions.
-- Port `1883` is plain TCP in the Direct Firmware endpoint. Payloads are application-encrypted, but MQTT metadata is visible; production deployments should restrict device egress/source IPs or use an approved private tunnel or use an approved private tunnel/VPN when transport-level protection is required.
-- Keep UTC synchronized. Authentication challenge expiry and the encrypted envelope replay window are time-sensitive.
-- Enforce `telemetryPolicy` from the copied connection configuration: batch size, rate, burst, payload size, and clock-skew limits must be treated as authoritative.
-- Bound offline telemetry queues. Do not reconnect and dump an unlimited backlog at the broker.
-- Use exact topics from the copied connection configuration; do not subscribe to `#` or cross-source topics.
-- Back off reconnect/auth failures exponentially with jitter. Repeated invalid proofs, crypto failures, ACL violations, and rate abuse are observable security signals.
-- If an API key has an IP allowlist, NAT/VPN/cellular egress changes can correctly cause authorization failure.
-
-
+- Configuration errors stop the client and park the task (no reboot loop); GPIO18 stays OFF. Malformed command packets are logged and dropped.
+- Keep the secret in encrypted NVS (flash encryption + NVS encryption); never log it or put it in the JSON, topics or source control.
+- Keep SNTP running: TLS validation, sequence numbers (`max(lastSeq + 1, unixMs)`) and command expiry depend on UTC. The client does not connect before the first sync.
+- The command-result cache is in RAM (64 × ~240 B). That is safe for this idempotent set-state output; a non-idempotent actuator needs a durable command journal.
+- Command packets larger than the 4 KB reassembly buffer are dropped; telemetry and result buffers are 96 B and 320 B.
+- ESP-MQTT itself allocates its network buffers and keeps QoS-1 messages in its outbox until the PUBACK; the snippet's own code does not allocate after startup.
+- Run one client per connection: when a second client connects with the same API key, it takes over and the first one is disconnected.
+- A PUBACK proves MQTT delivery only. Check the tag value in SCADALGERIA to confirm the platform accepted the data.

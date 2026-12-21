@@ -1,25 +1,49 @@
 // SCADALGERIA Direct Firmware example — Raspberry Pi 5 / C# (.NET 10)
 //
-// This single source file demonstrates the complete Direct Firmware lifecycle:
+// This single source file demonstrates the complete device-side lifecycle of
+// the current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
+// packet v2):
 //
-//   BCM17 -> "di.input1" telemetry -> SCADALGERIA
-//   BCM27 <- "do.output1" command  <- SCADALGERIA
+//   1. Load the copied firmware configuration (schema v3) and the separately
+//      supplied API-key secret.
+//   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
+//      copied CA (loaded from memory) and the broker host name.
+//   3. Authenticate with the CONNECT password (the API-key secret).
+//   4. Subscribe to the exact commands topic at QoS 1.
+//   5. Publish the digital input on change and as a heartbeat, within the
+//      copied telemetry policy.
+//   6. Receive a digital-output command, deduplicate and validate it, apply
+//      it, and publish the command result.
+//   7. Reconnect with exponential backoff and jitter.
 //
-// The example intentionally leaves the SCADALGERIA wire contract visible.
-// MQTTnet, MessagePack-CSharp, .NET cryptography, and System.Device.Gpio do
-// the generic work; the helpers below define the platform-specific protocol.
+// Hardware used by the snippet:
+//
+//   BCM17 -> active-low digital input -> SCADALGERIA tag "di.input1"
+//   BCM27 -> digital output          <- SCADALGERIA tag "do.output1"
+//
+// This is a protocol + GPIO reference, not a complete deployment. The
+// surrounding application owns service management, watchdogs, network
+// provisioning, OTA, secret provisioning, and production diagnostics.
 
 
 // ============================================================================
 // STEP 1 OF 9 — IMPORTS AND TARGET NOTES
+//
+//   MQTTnet            -> MQTT 3.1.1 over TLS
+//   MessagePack        -> MessagePackWriter / MessagePackReader (no reflection-based mapping)
+//   System.Device.Gpio -> Raspberry Pi 5 GPIO (libgpiod driver)
+//
+// TLS, X.509, JSON, and the CSPRNG come from the .NET base library. The project
+// is a plain "dotnet new console" project (implicit usings enabled).
 // ============================================================================
 
-using System.Buffers.Binary;
+using System.Buffers;
 using System.Device.Gpio;
-using System.IO;
-using System.Linq;
+using System.Diagnostics;
+using System.Net.Security;
+using System.Security.Authentication;
 using System.Security.Cryptography;
-using System.Text;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using MessagePack;
 using MQTTnet;
@@ -28,1167 +52,697 @@ using MQTTnet.Protocol;
 
 
 // ============================================================================
-// STEP 2 OF 9 — CONNECTION COPY JSON + API KEY SECRET
+// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
 //
-// Save Connection → Copy firmware configuration → Copy JSON as
-// `scadalgeria-connection.json`. The copied document is non-secret and is
-// authoritative for broker, identity, topic templates, QoS, policies, and tags.
-// Supply the API-key secret separately through SCADALGERIA_API_KEY.
+//   Connections → your connection → Copy firmware configuration → Download JSON
+//   saves the non-secret "scadalgeria-firmware.json":
+//
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.topics.telemetry / commands / commandResults
+//       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
+//                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
+//       tags[] = { address, dataType, direction [, sourceAddress] }
+//
+// The API-key secret is never in that file. It is the MQTT CONNECT password
+// and comes from the SCADALGERIA_API_KEY environment variable.
 // ============================================================================
 
-static string RequiredSecret(string name)
-{
-    var value = Environment.GetEnvironmentVariable(name);
-    if (string.IsNullOrWhiteSpace(value))
-        throw new InvalidOperationException($"Missing required secret: {name}");
-    return value;
-}
-
-static JsonElement RequiredObject(JsonElement parent, string name)
-{
-    if (!parent.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Object)
-        throw new InvalidOperationException($"Copied configuration field '{name}' must be an object");
-    return value;
-}
-
-static string RequiredString(JsonElement parent, string name)
-{
-    if (!parent.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(value.GetString()))
-        throw new InvalidOperationException($"Copied configuration field '{name}' is missing or invalid");
-    return value.GetString()!;
-}
-
-static string CreateUniqueClientId() =>
-    $"scada-{Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant()}";
-
-static string ResolveClientTopic(string template, string clientId)
-{
-    if (template.Split("{clientId}", StringSplitOptions.None).Length != 2)
-        throw new InvalidOperationException("Authentication topic template must contain exactly one {clientId}");
-    return template.Replace("{clientId}", clientId, StringComparison.Ordinal);
-}
-
-static void RequireBooleanTag(JsonElement root, string address, string direction)
-{
-    if (!root.TryGetProperty("tags", out var tags) || tags.ValueKind != JsonValueKind.Array)
-        throw new InvalidOperationException("Copied configuration does not contain a tags array");
-
-    var matches = tags.EnumerateArray()
-        .Where(tag => tag.TryGetProperty("address", out var a) && a.GetString() == address)
-        .ToArray();
-
-    if (matches.Length != 1 ||
-        RequiredString(matches[0], "dataType") != "Boolean" ||
-        RequiredString(matches[0], "direction") != direction)
-        throw new InvalidOperationException($"Tag '{address}' must exist exactly once as Boolean/{direction}");
-}
+const string ConfigSchema = "scadalgeria.direct-firmware.provisioning";
+const int ConfigSchemaVersion = 3;
 
 const string InputTagAddress = "di.input1";
 const string OutputTagAddress = "do.output1";
 
-var configurationPath = Environment.GetEnvironmentVariable("SCADALGERIA_CONFIG_FILE")
-    ?? "scadalgeria-connection.json";
-
-using var configurationDocument = JsonDocument.Parse(
-    File.ReadAllText(configurationPath)
-);
-
-var root = configurationDocument.RootElement;
-
-if (RequiredString(root, "schema") != "scadalgeria.direct-firmware.connection" ||
-    !root.TryGetProperty("schemaVersion", out var schemaVersion) || schemaVersion.GetInt32() != 1)
-    throw new InvalidOperationException("Unsupported SCADALGERIA connection configuration schema");
-
-var connection = RequiredObject(root, "connection");
-var identity = RequiredObject(root, "identity");
-var mqttConfiguration = RequiredObject(root, "mqtt");
-var broker = RequiredObject(mqttConfiguration, "broker");
-var topics = RequiredObject(mqttConfiguration, "topics");
-var qos = RequiredObject(mqttConfiguration, "qos");
-var authentication = RequiredObject(root, "authentication");
-var encryption = RequiredObject(root, "encryption");
-var kdf = RequiredObject(encryption, "sessionKeyDerivation");
-var secretsContract = RequiredObject(root, "secrets");
-
-if (!connection.TryGetProperty("enabled", out var enabled) || enabled.ValueKind != JsonValueKind.True)
-    throw new InvalidOperationException("The copied Connection is disabled");
-if (RequiredString(mqttConfiguration, "protocol") != "3.1.1" ||
-    !mqttConfiguration.TryGetProperty("cleanSession", out var cleanSession) || cleanSession.ValueKind != JsonValueKind.True)
-    throw new InvalidOperationException("This example requires MQTT 3.1.1 with cleanSession=true");
-if (RequiredString(broker, "transport") != "tcp")
-    throw new InvalidOperationException("Unsupported copied MQTT transport");
-if (RequiredString(mqttConfiguration, "clientIdRequirement") != "unique-per-active-session")
-    throw new InvalidOperationException("Unsupported clientIdRequirement");
-if (qos.GetProperty("telemetry").GetInt32() != 1 || qos.GetProperty("commands").GetInt32() != 1 || qos.GetProperty("commandResults").GetInt32() != 1)
-    throw new InvalidOperationException("This example requires copied telemetry/command/result QoS values of 1");
-if (RequiredString(authentication, "scheme") != "HMAC-SHA256" || RequiredString(encryption, "scheme") != "AES-256-GCM")
-    throw new InvalidOperationException("Unsupported authentication/encryption contract");
-if (RequiredString(kdf, "algorithm") != "HKDF-SHA256" || RequiredString(kdf, "info") != "SCADA-ENC-v1")
-    throw new InvalidOperationException("Unsupported session-key derivation contract");
-if (!secretsContract.TryGetProperty("apiKeySecretIncluded", out var secretIncluded) || secretIncluded.ValueKind != JsonValueKind.False)
-    throw new InvalidOperationException("Connection Copy JSON must never contain the API-key secret");
-
-RequireBooleanTag(root, InputTagAddress, "Input");
-RequireBooleanTag(root, OutputTagAddress, "Output");
-
-var clientId = CreateUniqueClientId();
-
-var configuration = new ScadalgeriaConfiguration
+static string RequireText(JsonElement parent, string key)
 {
-    Host = RequiredString(broker, "host"),
-    Port = broker.GetProperty("port").GetInt32(),
-    ClientId = clientId,
-    MqttUsername = RequiredString(mqttConfiguration, "username"),
-    ApiKeyId = RequiredString(identity, "keyId"),
-    ApiKeyToken = RequiredSecret("SCADALGERIA_API_KEY"),
-    AuthChallengeTopic = ResolveClientTopic(RequiredString(topics, "authenticationChallenge"), clientId),
-    AuthResponseTopic = ResolveClientTopic(RequiredString(topics, "authenticationResponse"), clientId),
-    TelemetryTopic = RequiredString(topics, "telemetry"),
-    CommandsTopic = RequiredString(topics, "commands"),
-    CommandResultTopic = RequiredString(topics, "commandResults"),
-};
+    if (parent.ValueKind != JsonValueKind.Object ||
+        !parent.TryGetProperty(key, out var value) ||
+        value.ValueKind != JsonValueKind.String ||
+        string.IsNullOrEmpty(value.GetString()))
+        throw new InvalidOperationException($"Copied configuration field '{key}' is missing or empty");
+    return value.GetString()!;
+}
+
+static int RequirePositiveInt(JsonElement parent, string key)
+{
+    if (parent.ValueKind != JsonValueKind.Object ||
+        !parent.TryGetProperty(key, out var value) ||
+        value.ValueKind != JsonValueKind.Number ||
+        !value.TryGetInt32(out var number) ||
+        number <= 0)
+        throw new InvalidOperationException($"Copied configuration field '{key}' must be a positive integer");
+    return number;
+}
+
+static JsonElement Child(JsonElement parent, string key) =>
+    parent.ValueKind == JsonValueKind.Object && parent.TryGetProperty(key, out var value) ? value : default;
+
+static bool HasText(JsonElement parent, string key, string expected) =>
+    Child(parent, key) is { ValueKind: JsonValueKind.String } value && value.ValueEquals(expected);
+
+static void RequireTag(JsonElement tags, string address, string direction)
+{
+    var matches = 0;
+    JsonElement match = default;
+    foreach (var tag in tags.EnumerateArray())
+    {
+        if (HasText(tag, "address", address))
+        {
+            matches++;
+            match = tag;
+        }
+    }
+
+    if (matches != 1 || !HasText(match, "dataType", "Boolean") || !HasText(match, "direction", direction))
+        throw new InvalidOperationException($"Configuration must contain exactly one Boolean/{direction} tag '{address}'");
+}
+
+static ScadalgeriaConfiguration LoadConfiguration(string path)
+{
+    using var document = JsonDocument.Parse(File.ReadAllText(path));
+    var root = document.RootElement;
+
+    if (!HasText(root, "schema", ConfigSchema) ||
+        Child(root, "schemaVersion") is not { ValueKind: JsonValueKind.Number } version ||
+        !version.TryGetInt32(out var schemaVersion) || schemaVersion != ConfigSchemaVersion)
+        throw new InvalidOperationException("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+
+    var broker = Child(root, "mqtt");
+    var topics = Child(broker, "topics");
+    var policy = Child(root, "telemetryPolicy");
+    var tags = Child(root, "tags");
+    if (tags.ValueKind != JsonValueKind.Array)
+        throw new InvalidOperationException("Copied configuration field 'tags' must be an array");
+
+    var port = RequirePositiveInt(broker, "port");
+    if (port > 65535 || port == 1883)
+        throw new InvalidOperationException("The copied port is not an MQTTS port");
+    var caPem = RequireText(broker, "caCertificatePem");
+    if (!caPem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal))
+        throw new InvalidOperationException("The copied CA certificate is missing");
+
+    RequireTag(tags, InputTagAddress, "Input");
+    RequireTag(tags, OutputTagAddress, "Output");
+    RequirePositiveInt(policy, "maxOrdinaryFramesPerBatch"); // this example sends 1 frame per batch
+
+    return new ScadalgeriaConfiguration(
+        Host: RequireText(broker, "host"),
+        Port: port,
+        CaCertificatePem: caPem,
+        Username: RequireText(broker, "username"),
+        TelemetryTopic: RequireText(topics, "telemetry"),
+        CommandsTopic: RequireText(topics, "commands"),
+        ResultsTopic: RequireText(topics, "commandResults"),
+        BatchesPerSecond: RequirePositiveInt(policy, "sustainedBatchesPerSecond"),
+        BurstCapacity: RequirePositiveInt(policy, "burstCapacity"),
+        HeartbeatSeconds: RequirePositiveInt(policy, "heartbeatTimeoutSeconds"));
+}
+
+static string RequiredSecret(string name)
+{
+    var value = Environment.GetEnvironmentVariable(name);
+    if (string.IsNullOrEmpty(value))
+        throw new InvalidOperationException($"Missing required secret: {name}");
+    return value;
+}
+
+var configurationPath = Environment.GetEnvironmentVariable("SCADALGERIA_CONFIG_FILE") is { Length: > 0 } customPath
+    ? customPath
+    : "scadalgeria-firmware.json";
+
+var config = LoadConfiguration(configurationPath);
+var apiKeySecret = RequiredSecret("SCADALGERIA_API_KEY");
+
+// One cryptographically random ClientId per running process; reused on reconnect.
+var clientId = "scada-" + RandomNumberGenerator.GetHexString(16, lowercase: true);
+
+var heartbeatInterval = TimeSpan.FromSeconds(config.HeartbeatSeconds / 2.0);
 
 
 // ============================================================================
-//
 // STEP 3 OF 9 — LOCAL DIGITAL I/O
 //
-// BCM17 -> active-low input with pull-up.
-// BCM27 -> set-state digital output.
+//   BCM17 -> input with internal pull-up, switch to GND (active low)
+//   BCM27 -> output, drive only a logic input or a current-limited LED
 //
 // Never drive an industrial load directly from a Raspberry Pi GPIO. Use the
 // correct isolation/driver hardware for the actual field device.
 // ============================================================================
 
+const int InputGpio = 17;
+const int OutputGpio = 27;
+
 using var gpio = new GpioController();
+gpio.OpenPin(InputGpio, PinMode.InputPullUp);
+gpio.OpenPin(OutputGpio, PinMode.Output);
+gpio.Write(OutputGpio, PinValue.Low);
 
-gpio.OpenPin(
-    17,
-    PinMode.InputPullUp
-);
+// Returns 1 when the active-low switch is asserted, otherwise 0.
+int ReadDigitalInput() => gpio.Read(InputGpio) == PinValue.Low ? 1 : 0;
 
-gpio.OpenPin(
-    27,
-    PinMode.Output
-);
-
-gpio.Write(
-    27,
-    PinValue.Low
-);
-
-int ReadDigitalInput()
-{
-    return gpio.Read(17) == PinValue.Low
-        ? 1
-        : 0;
-}
-
-void WriteDigitalOutput(int value)
-{
-    gpio.Write(
-        27,
-        value == 1
-            ? PinValue.High
-            : PinValue.Low
-    );
-}
+void WriteDigitalOutput(int value) => gpio.Write(OutputGpio, value == 1 ? PinValue.High : PinValue.Low);
 
 
 // ============================================================================
-// STEP 4 OF 9 — DURABLE DEVICE STATE
+// STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded)
 //
-// The device->platform envelope Seq is durable replay/order state. It must not
-// reset on MQTT reconnect, process restart, host reboot, or power loss.
+// Sequence must keep increasing for the life of the device: the platform
+// discards a Sequence it has already seen. With a
+// UTC-synchronized clock this needs no disk writes:
 //
-// Persist the incremented value before returning it. If the process crashes,
-// a skipped number is safe; reusing an old number is not.
+//     seq = max(lastSeq + 1, currentUnixMs)
 //
-// Final command results are cached by CommandDto.Id so a normal at-least-once
-// redelivery can return the same result without applying the output again.
+// The command-result cache answers QoS-1 redelivery without actuating twice:
+// a Dictionary for O(1) lookup plus a fixed 64-slot ring that names the
+// oldest entry for O(1) eviction. It lives in RAM: fine for this idempotent
+// set-state output. A non-idempotent actuator needs a durable command journal.
 // ============================================================================
 
-var stateStore = DeviceStateStore.Load(
-    ".scadalgeria-state.json"
-);
+const int MaxCachedResults = 64;
 
-var stateLock = new object();
+ulong lastSequence = 0;
+var cachedResults = new Dictionary<string, CommandResult>(MaxCachedResults, StringComparer.Ordinal);
+var cacheRing = new string?[MaxCachedResults];
+var cacheRingNext = 0;
 
-ulong ReserveNextSequence()
+static ulong CurrentUnixMilliseconds() => (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+// Called only while holding publishGate (STEP 6), so packets leave in sequence order.
+ulong NextSequence()
 {
-    lock (stateLock)
-    {
-        stateStore.Sequence++;
-        stateStore.Save();
-
-        return stateStore.Sequence;
-    }
+    lastSequence = Math.Max(lastSequence + 1, CurrentUnixMilliseconds());
+    return lastSequence;
 }
 
-CommandResultDto? GetCachedCommandResult(string commandId)
+CommandResult? FindCachedResult(string commandId)
 {
-    lock (stateLock)
-    {
-        stateStore.CommandResults.TryGetValue(
-            commandId,
-            out var result
-        );
-
-        return result;
-    }
+    lock (cachedResults)
+        return cachedResults.GetValueOrDefault(commandId);
 }
 
-void RememberCommandResult(
-    string commandId,
-    CommandResultDto result
-)
+void RememberResult(CommandResult result)
 {
-    lock (stateLock)
+    lock (cachedResults)
     {
-        stateStore.CommandResults[commandId] = result;
-        stateStore.TrimCommandResults(64);
-        stateStore.Save();
+        if (cacheRing[cacheRingNext] is { } oldest)
+            cachedResults.Remove(oldest);
+        cacheRing[cacheRingNext] = result.CommandId;
+        cachedResults[result.CommandId] = result;
+        cacheRingNext = (cacheRingNext + 1) % MaxCachedResults;
     }
 }
 
 
 // ============================================================================
-// STEP 5 OF 9 — AUTHENTICATION CRYPTOGRAPHY AND SESSION STATE
+// STEP 5 OF 9 — TLS + MQTT 3.1.1 SESSION SETTINGS
 //
-// MQTT CONNECT does not mean the Direct Firmware session is authenticated.
+//   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
+//   TLS 1.2+ trusting ONLY the copied CA (loaded from memory), host name verified
+//   username = copied mqtt.username, password = API-key secret
 //
-// The application-layer flow is:
-//
-//   CONNECT MQTT 3.1.1 / CleanSession=true
-//       ↓
-//   subscribe ONLY to authChallenge
-//       ↓
-//   receive [ServerNonce, ExpiresAtUnixMs]
-//       ↓
-//   create 16-byte ClientNonce
-//       ↓
-//   HMAC-SHA256(ServerNonce || ClientNonce || UTF8(ClientId))
-//       ↓
-//   publish [ClientNonce, Auth]
-//       ↓
-//   derive 32-byte HKDF-SHA256 session key
-//       ↓
-//   subscribe to the exact commands topic
-//       ↓
-//   GrantedQoS1 proves promotion for this bidirectional example
-//
-// Every reconnect discards the old session key and repeats authentication.
+// SslStream checks the certificate host name against TargetHost and reports a
+// mismatch in SslPolicyErrors. The chain is then rebuilt against the copied CA
+// alone (CustomRootTrust), so the operating-system trust store is not used.
+// There is no plaintext fallback and no "insecure" switch.
 // ============================================================================
 
-var sessionLock = new object();
-byte[]? sessionKey = null;
-var authenticationState = new AuthenticationState();
+using var caCertificate = X509Certificate2.CreateFromPem(config.CaCertificatePem);
 
-var messagePackOptions = MessagePackSerializerOptions.Standard
-    .WithSecurity(MessagePackSecurity.UntrustedData);
-
-ulong CurrentUnixMilliseconds()
+bool ValidateBrokerCertificate(MqttClientCertificateValidationEventArgs args)
 {
-    return checked(
-        (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-    );
+    const SslPolicyErrors HostErrors =
+        SslPolicyErrors.RemoteCertificateNotAvailable | SslPolicyErrors.RemoteCertificateNameMismatch;
+    if ((args.SslPolicyErrors & HostErrors) != 0 || args.Certificate is null)
+        return false;
+
+    using var chain = new X509Chain();
+    chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+    chain.ChainPolicy.CustomTrustStore.Add(caCertificate);
+    chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+    if (args.Chain is not null)
+        foreach (var element in args.Chain.ChainElements)
+            chain.ChainPolicy.ExtraStore.Add(element.Certificate); // server-sent intermediates (untrusted)
+
+    using var serverCertificate = X509CertificateLoader.LoadCertificate(args.Certificate.GetRawCertData());
+    return chain.Build(serverCertificate);
 }
 
-void SetSessionKey(byte[] value)
-{
-    lock (sessionLock)
-    {
-        sessionKey = value.ToArray();
-    }
-}
-
-void ClearAuthenticatedSession()
-{
-    lock (sessionLock)
-    {
-        sessionKey = null;
-    }
-
-    authenticationState.IsAuthenticated = false;
-}
-
-byte[] RequireSessionKey()
-{
-    lock (sessionLock)
-    {
-        return sessionKey?.ToArray()
-            ?? throw new InvalidOperationException(
-                "SCADALGERIA session is not authenticated"
-            );
-    }
-}
-
-byte[] DeriveSessionKey(
-    byte[] serverNonce,
-    byte[] clientNonce
-)
-{
-    var derivedKey = new byte[32];
-
-    var salt = serverNonce
-        .Concat(clientNonce)
-        .ToArray();
-
-    HKDF.DeriveKey(
-        HashAlgorithmName.SHA256,
-        Encoding.UTF8.GetBytes(configuration.ApiKeyToken),
-        derivedKey,
-        salt,
-        Encoding.UTF8.GetBytes("SCADA-ENC-v1")
-    );
-
-    return derivedKey;
-}
-
-byte[] BuildAuthenticationProof(
-    byte[] serverNonce,
-    byte[] clientNonce
-)
-{
-    var proofInput = serverNonce
-        .Concat(clientNonce)
-        .Concat(
-            Encoding.UTF8.GetBytes(configuration.ClientId)
-        )
-        .ToArray();
-
-    return HMACSHA256.HashData(
-        Encoding.UTF8.GetBytes(configuration.ApiKeyToken),
-        proofInput
-    );
-}
-
-
-// ============================================================================
-// STEP 6 OF 9 — MESSAGEPACK DTOs AND AES-256-GCM ENVELOPE
-//
-// AesGcmEnvelopeDto:
-//
-//   [0] KeyId
-//   [1] Nonce        12 random bytes
-//   [2] Ciphertext
-//   [3] GcmTag       16 bytes
-//   [4] Seq          durable uint64
-//   [5] TsUnixMs     current UTC milliseconds
-//
-// AAD is exactly:
-//
-//   UInt64BE(Seq) || UInt64BE(TsUnixMs)
-//
-// Nonce != Seq. The nonce protects AES-GCM uniqueness inside the current
-// session; Seq is durable replay/order identity across sessions.
-// ============================================================================
-
-byte[] BuildEnvelopeAad(
-    ulong sequence,
-    ulong timestampMs
-)
-{
-    var aad = new byte[16];
-
-    BinaryPrimitives.WriteUInt64BigEndian(
-        aad.AsSpan(0, 8),
-        sequence
-    );
-
-    BinaryPrimitives.WriteUInt64BigEndian(
-        aad.AsSpan(8, 8),
-        timestampMs
-    );
-
-    return aad;
-}
-
-byte[] EncryptScadalgeriaPayload<T>(T innerMessage)
-{
-    var encryptionKey = RequireSessionKey();
-
-    var sequence = ReserveNextSequence();
-    var timestampMs = CurrentUnixMilliseconds();
-    var nonce = RandomNumberGenerator.GetBytes(12);
-
-    var plaintext = MessagePackSerializer.Serialize(
-        innerMessage,
-        messagePackOptions
-    );
-
-    var ciphertext = new byte[plaintext.Length];
-    var gcmTag = new byte[16];
-
-    using var aesGcm = new AesGcm(
-        encryptionKey,
-        tagSizeInBytes: 16
-    );
-
-    aesGcm.Encrypt(
-        nonce,
-        plaintext,
-        ciphertext,
-        gcmTag,
-        BuildEnvelopeAad(
-            sequence,
-            timestampMs
-        )
-    );
-
-    var envelope = new AesGcmEnvelopeDto
-    {
-        KeyId = configuration.ApiKeyId,
-        Nonce = nonce,
-        Ciphertext = ciphertext,
-        GcmTag = gcmTag,
-        Seq = sequence,
-        TsUnixMs = timestampMs,
-    };
-
-    return MessagePackSerializer.Serialize(
-        envelope,
-        messagePackOptions
-    );
-}
-
-T DecryptScadalgeriaPayload<T>(
-    ReadOnlyMemory<byte> envelopePayload
-)
-{
-    var envelope = MessagePackSerializer.Deserialize<AesGcmEnvelopeDto>(
-        envelopePayload,
-        messagePackOptions
-    );
-
-    if (envelope.KeyId != configuration.ApiKeyId)
-    {
-        throw new CryptographicException(
-            "Encrypted envelope KeyId does not match this credential"
-        );
-    }
-
-    if (envelope.Nonce.Length != 12)
-    {
-        throw new CryptographicException(
-            "Encrypted envelope nonce must be 12 bytes"
-        );
-    }
-
-    if (envelope.GcmTag.Length != 16)
-    {
-        throw new CryptographicException(
-            "Encrypted envelope GCM tag must be 16 bytes"
-        );
-    }
-
-    var plaintext = new byte[envelope.Ciphertext.Length];
-
-    using var aesGcm = new AesGcm(
-        RequireSessionKey(),
-        tagSizeInBytes: 16
-    );
-
-    aesGcm.Decrypt(
-        envelope.Nonce,
-        envelope.Ciphertext,
-        envelope.GcmTag,
-        plaintext,
-        BuildEnvelopeAad(
-            envelope.Seq,
-            envelope.TsUnixMs
-        )
-    );
-
-    return MessagePackSerializer.Deserialize<T>(
-        plaintext,
-        messagePackOptions
-    );
-}
-
-
-// ============================================================================
-// STEP 7 OF 9 — MQTT HELPERS, AUTHENTICATION, AND TELEMETRY
-// ============================================================================
-
-var mqttClient = new MqttClientFactory()
-    .CreateMqttClient();
+var mqttClient = new MqttClientFactory().CreateMqttClient();
 
 var mqttOptions = new MqttClientOptionsBuilder()
-    .WithTcpServer(
-        configuration.Host,
-        configuration.Port
-    )
-    .WithClientId(configuration.ClientId)
-    .WithCredentials(
-        configuration.MqttUsername,
-        ""
-    )
+    .WithTcpServer(config.Host, config.Port)
+    .WithTlsOptions(tls => tls
+        .UseTls()
+        .WithTargetHost(config.Host)
+        .WithSslProtocols(SslProtocols.Tls12 | SslProtocols.Tls13)
+        .WithCertificateValidationHandler(ValidateBrokerCertificate))
     .WithProtocolVersion(MqttProtocolVersion.V311)
-    .WithCleanSession()
+    .WithClientId(clientId)
+    .WithCredentials(config.Username, apiKeySecret)
+    .WithCleanSession(true)
+    .WithKeepAlivePeriod(TimeSpan.FromSeconds(60))
+    .WithTimeout(TimeSpan.FromSeconds(15))
     .Build();
 
-async Task SubscribeExactQos1Async(string topic)
-{
-    var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
-        .WithTopicFilter(
-            filter => filter
-                .WithTopic(topic)
-                .WithQualityOfServiceLevel(
-                    MqttQualityOfServiceLevel.AtLeastOnce
-                )
-        )
-        .Build();
-
-    var result = await mqttClient.SubscribeAsync(
-        subscribeOptions
-    );
-
-    if (
-        result.Items.Count != 1
-        || result.Items.First().ResultCode
-            != MqttClientSubscribeResultCode.GrantedQoS1
-    )
-    {
-        throw new InvalidOperationException(
-            $"The broker did not grant QoS 1 subscription: {topic}"
-        );
-    }
-}
-
-async Task PublishRawQos1Async(
-    string topic,
-    byte[] payload
-)
-{
-    var message = new MqttApplicationMessageBuilder()
-        .WithTopic(topic)
-        .WithPayload(payload)
-        .WithQualityOfServiceLevel(
-            MqttQualityOfServiceLevel.AtLeastOnce
-        )
-        .WithRetainFlag(false)
-        .Build();
-
-    await mqttClient.PublishAsync(message);
-}
-
-async Task PublishEncryptedAsync<T>(
-    string topic,
-    T innerMessage
-)
-{
-    await PublishRawQos1Async(
-        topic,
-        EncryptScadalgeriaPayload(innerMessage)
-    );
-}
-
-async Task PublishDigitalInputTelemetryAsync()
-{
-    var inputValue = ReadDigitalInput();
-
-    var batch = new TagFrameBatchDto
-    {
-        Frames =
-        [
-            new TagFrameDto
-            {
-                Address = InputTagAddress,
-                ValNum = inputValue,
-                ValStr = null,
-
-                // Direct Firmware convention: inner frame timestamp 0 asks
-                // the platform to stamp capture time after decrypt.
-                TsUnixMs = 0,
-                Quality = 192,
-            },
-        ],
-        TraceId = null,
-        SchemaVersion = 1,
-    };
-
-    await PublishEncryptedAsync(
-        configuration.TelemetryTopic,
-        batch
-    );
-
-    Console.WriteLine(
-        $"Telemetry sent: {InputTagAddress}={inputValue}"
-    );
-}
+var commandSubscription = new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(config.CommandsTopic, MqttQualityOfServiceLevel.AtLeastOnce)
+    .Build();
 
 
 // ============================================================================
-// STEP 8 OF 9 — COMMAND VALIDATION, LOCAL ACTUATION, AND COMMAND RESULT
-// ============================================================================
-
-async Task AuthenticateWithScadalgeriaAsync(
-    ReadOnlyMemory<byte> payload
-)
-{
-    var challenge = MessagePackSerializer.Deserialize<MqttAuthChallengeDto>(
-        payload,
-        messagePackOptions
-    );
-
-    if (challenge.ServerNonce.Length != 16)
-    {
-        throw new CryptographicException(
-            "Authentication ServerNonce must be 16 bytes"
-        );
-    }
-
-    if (
-        CurrentUnixMilliseconds()
-        >= checked((ulong)challenge.ExpiresAtUnixMs)
-    )
-    {
-        throw new CryptographicException(
-            "SCADALGERIA authentication challenge expired"
-        );
-    }
-
-    var clientNonce = RandomNumberGenerator.GetBytes(16);
-
-    var authenticationProof = BuildAuthenticationProof(
-        challenge.ServerNonce,
-        clientNonce
-    );
-
-    var newSessionKey = DeriveSessionKey(
-        challenge.ServerNonce,
-        clientNonce
-    );
-
-    SetSessionKey(newSessionKey);
-
-    var response = new MqttAuthResponseDto
-    {
-        ClientNonce = clientNonce,
-        Auth = authenticationProof,
-    };
-
-    await PublishRawQos1Async(
-        configuration.AuthResponseTopic,
-        MessagePackSerializer.Serialize(
-            response,
-            messagePackOptions
-        )
-    );
-
-    // There is no custom AUTH_OK packet. The exact post-auth command
-    // subscription provides a concrete promotion gate for this example.
-    await SubscribeExactQos1Async(
-        configuration.CommandsTopic
-    );
-
-    authenticationState.IsAuthenticated = true;
-
-    Console.WriteLine(
-        "SCADALGERIA session authenticated; telemetry and commands are enabled"
-    );
-}
-
-static int ParseOutputBit(object? value)
-{
-    return value switch
-    {
-        bool boolean => boolean ? 1 : 0,
-
-        byte number when number <= 1 => number,
-        sbyte number when number is 0 or 1 => number,
-        short number when number is 0 or 1 => number,
-        ushort number when number <= 1 => number,
-        int number when number is 0 or 1 => number,
-        uint number when number <= 1 => (int)number,
-        long number when number is 0 or 1 => (int)number,
-        ulong number when number <= 1 => (int)number,
-        float number when number is 0 or 1 => (int)number,
-        double number when number is 0 or 1 => (int)number,
-
-        _ => throw new InvalidOperationException(
-            "do.output1 accepts only 0 or 1"
-        ),
-    };
-}
-
-async Task HandleScadalgeriaCommandAsync(
-    ReadOnlyMemory<byte> encryptedPayload
-)
-{
-    var command = DecryptScadalgeriaPayload<CommandDto>(
-        encryptedPayload
-    );
-
-    if (string.IsNullOrWhiteSpace(command.Id))
-    {
-        throw new InvalidOperationException(
-            "Command Id must not be empty"
-        );
-    }
-
-    var cachedResult = GetCachedCommandResult(
-        command.Id
-    );
-
-    if (cachedResult is not null)
-    {
-        Console.WriteLine(
-            $"Command redelivery detected: {command.Id}; returning cached result"
-        );
-
-        await PublishEncryptedAsync(
-            configuration.CommandResultTopic,
-            cachedResult
-        );
-
-        return;
-    }
-
-    CommandResultDto finalResult;
-
-    try
-    {
-        if (command.SchemaVersion != 2)
-        {
-            throw new InvalidOperationException(
-                $"Unsupported CommandDto schema version: {command.SchemaVersion}"
-            );
-        }
-
-        if (command.TagAddress != OutputTagAddress)
-        {
-            throw new InvalidOperationException(
-                $"Unsupported command address: {command.TagAddress}"
-            );
-        }
-
-        if (
-            command.Expiry
-            <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-        )
-        {
-            throw new InvalidOperationException(
-                "Command expired"
-            );
-        }
-
-        if (
-            command.RequiresConfirmation
-            && !command.Confirmed
-        )
-        {
-            throw new InvalidOperationException(
-                "Command requires operator confirmation"
-            );
-        }
-
-        var outputValue = ParseOutputBit(
-            command.Value
-        );
-
-        WriteDigitalOutput(
-            outputValue
-        );
-
-        finalResult = new CommandResultDto
-        {
-            CommandId = command.Id,
-            Success = true,
-            ErrorMessage = null,
-            Data = JsonSerializer.Serialize(
-                new { appliedValue = outputValue }
-            ),
-            SchemaVersion = 1,
-        };
-
-        Console.WriteLine(
-            $"Command applied: {OutputTagAddress}={outputValue}"
-        );
-    }
-    catch (Exception commandError)
-    {
-        var boundedError = commandError.Message.Length <= 256
-            ? commandError.Message
-            : commandError.Message[..256];
-
-        finalResult = new CommandResultDto
-        {
-            CommandId = command.Id,
-            Success = false,
-            ErrorMessage = boundedError,
-            Data = null,
-            SchemaVersion = 1,
-        };
-
-        Console.Error.WriteLine(
-            $"Command rejected: {commandError.Message}"
-        );
-    }
-
-    RememberCommandResult(
-        command.Id,
-        finalResult
-    );
-
-    await PublishEncryptedAsync(
-        configuration.CommandResultTopic,
-        finalResult
-    );
-}
-
-
-// ============================================================================
-// STEP 9 OF 9 — MQTT 3.1.1 LIFECYCLE, RECONNECT, AND MAIN LOOP
+// STEP 6 OF 9 — MESSAGEPACK PACKET v2 CODEC
 //
-// On every new connection we clear the previous app-layer session and
-// subscribe only to authChallenge. Telemetry pauses until promotion succeeds.
+//   Packet        = [ 2, Sequence:uint64, TransmitTimestampUnixMs:uint64, Body ]
+//   TagFrameBatch = [ Frames, TraceId|nil, 1 ]
+//   TagFrame      = [ Address, ValNum|nil, ValStr|nil, TsUnixMs, Quality ]
+//   Command       = [ Id, TagAddress, Value, Timestamp(ext -1), Expiry,
+//                     LeasedUntil|nil, TraceId|nil, RequiresConfirmation,
+//                     Confirmed, 2 ]
+//   CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]
+//
+// Body is a nested native MessagePack value, never a byte string. Packets are
+// written by a MessagePackWriter into ONE reused ArrayBufferWriter and sent
+// through two reused MqttApplicationMessage objects (one per topic, resolved
+// once). publishGate serializes sequence + encode + publish, and the buffer is
+// reused only after PublishAsync has returned (PUBACK received).
+// Commands are read with a MessagePackReader directly over the received
+// payload sequence: no object mapping, no reflection, unknown fields are skipped.
 // ============================================================================
 
-mqttClient.ConnectedAsync += async _ =>
+const int PacketVersion = 2;
+const int MaxPacketBytes = 1_048_576;
+const int QualityGood = 192;
+const string AppliedZero = "{\"appliedValue\":0}";
+const string AppliedOne = "{\"appliedValue\":1}";
+
+var encodeBuffer = new ArrayBufferWriter<byte>(256);
+var publishGate = new SemaphoreSlim(1, 1);
+
+var telemetryMessage = new MqttApplicationMessage
 {
-    ClearAuthenticatedSession();
-
-    Console.WriteLine(
-        "MQTT connected; waiting for a fresh SCADALGERIA challenge"
-    );
-
-    await SubscribeExactQos1Async(
-        configuration.AuthChallengeTopic
-    );
+    Topic = config.TelemetryTopic,
+    QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+    Retain = false,
+};
+var resultMessage = new MqttApplicationMessage
+{
+    Topic = config.ResultsTopic,
+    QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+    Retain = false,
 };
 
-mqttClient.ApplicationMessageReceivedAsync += async eventArgs =>
+void WritePacketHeader(ref MessagePackWriter writer)
 {
+    writer.WriteArrayHeader(4);
+    writer.Write(PacketVersion);
+    writer.Write(NextSequence());
+    writer.Write(CurrentUnixMilliseconds());
+}
+
+void EncodeTelemetry(int inputValue)
+{
+    encodeBuffer.ResetWrittenCount();
+    var writer = new MessagePackWriter(encodeBuffer);
+    WritePacketHeader(ref writer);
+    writer.WriteArrayHeader(3);                 // TagFrameBatch
+    writer.WriteArrayHeader(1);                 //   Frames
+    writer.WriteArrayHeader(5);                 //     TagFrame
+    writer.WriteString("di.input1"u8);          //       Address (pre-encoded UTF-8)
+    writer.Write((double)inputValue);           //       ValNum: always float64 (0xcb)
+    writer.WriteNil();                          //       ValStr
+    writer.Write(0);                            //       TsUnixMs = 0 -> platform stamps
+    writer.Write(QualityGood);                  //       Quality
+    writer.WriteNil();                          //   TraceId
+    writer.Write(1);                            //   SchemaVersion
+    writer.Flush();
+}
+
+void EncodeResult(CommandResult result)
+{
+    encodeBuffer.ResetWrittenCount();
+    var writer = new MessagePackWriter(encodeBuffer);
+    WritePacketHeader(ref writer);
+    writer.WriteArrayHeader(5);                 // CommandResult
+    writer.Write(result.CommandId);
+    writer.Write(result.Success);
+    writer.Write(result.ErrorMessage);          // null -> nil
+    writer.Write(result.Data);                  // null -> nil
+    writer.Write(1);                            // SchemaVersion
+    writer.Flush();
+}
+
+async Task PublishTelemetryAsync(int inputValue, CancellationToken cancellationToken)
+{
+    await publishGate.WaitAsync(cancellationToken);
     try
     {
-        var topic = eventArgs.ApplicationMessage.Topic;
-        var payload = eventArgs.ApplicationMessage.Payload;
-
-        if (topic == configuration.AuthChallengeTopic)
-        {
-            await AuthenticateWithScadalgeriaAsync(
-                payload
-            );
-
-            return;
-        }
-
-        if (
-            topic == configuration.CommandsTopic
-            && authenticationState.IsAuthenticated
-        )
-        {
-            await HandleScadalgeriaCommandAsync(
-                payload
-            );
-        }
-    }
-    catch (Exception protocolError)
-    {
-        // Never print the API token, HMAC material, or session key.
-        Console.Error.WriteLine(
-            $"SCADALGERIA protocol error: {protocolError.Message}"
-        );
-    }
-};
-
-var reconnectGate = new SemaphoreSlim(1, 1);
-
-mqttClient.DisconnectedAsync += async _ =>
-{
-    ClearAuthenticatedSession();
-
-    if (!await reconnectGate.WaitAsync(0))
-    {
-        return;
-    }
-
-    try
-    {
-        var delay = TimeSpan.FromSeconds(1);
-
-        while (!mqttClient.IsConnected)
-        {
-            try
-            {
-                await Task.Delay(delay);
-                await mqttClient.ConnectAsync(mqttOptions);
-            }
-            catch (Exception reconnectError)
-            {
-                Console.Error.WriteLine(
-                    $"MQTT reconnect failed: {reconnectError.Message}"
-                );
-
-                var nextSeconds = Math.Min(
-                    delay.TotalSeconds * 2,
-                    30
-                );
-
-                delay = TimeSpan.FromSeconds(
-                    nextSeconds
-                );
-            }
-        }
+        EncodeTelemetry(inputValue);
+        telemetryMessage.Payload = new ReadOnlySequence<byte>(encodeBuffer.WrittenMemory);
+        await mqttClient.PublishAsync(telemetryMessage, cancellationToken);
     }
     finally
     {
-        reconnectGate.Release();
+        publishGate.Release();
+    }
+}
+
+async Task PublishResultAsync(CommandResult result)
+{
+    await publishGate.WaitAsync();
+    try
+    {
+        EncodeResult(result);
+        resultMessage.Payload = new ReadOnlySequence<byte>(encodeBuffer.WrittenMemory);
+        await mqttClient.PublishAsync(resultMessage);
+    }
+    finally
+    {
+        publishGate.Release();
+    }
+}
+
+// Reads any MessagePack integer; uint64 values above long.MaxValue saturate.
+static long ReadInteger(ref MessagePackReader reader)
+{
+    if (reader.NextCode == MessagePackCode.UInt64)
+    {
+        var unsigned = reader.ReadUInt64();
+        return unsigned > long.MaxValue ? long.MaxValue : (long)unsigned;
+    }
+    return reader.ReadInt64();
+}
+
+// Command Value -> 0 / 1, or -1 when it is not true/false or numeric 0/1.
+static int ReadOutputBit(ref MessagePackReader reader)
+{
+    switch (reader.NextMessagePackType)
+    {
+        case MessagePackType.Boolean:
+            return reader.ReadBoolean() ? 1 : 0;
+        case MessagePackType.Integer:
+            var integer = ReadInteger(ref reader);
+            return integer is 0 or 1 ? (int)integer : -1;
+        case MessagePackType.Float:
+            var number = reader.ReadDouble();
+            return number == 0 ? 0 : number == 1 ? 1 : -1;
+        default:
+            reader.Skip(); // string, nil, ...: not a valid output value
+            return -1;
+    }
+}
+
+static DecodedCommand DecodeCommand(ReadOnlySequence<byte> payload)
+{
+    if (payload.IsEmpty || payload.Length > MaxPacketBytes)
+        throw new InvalidDataException("Command packet is empty or too large");
+
+    var reader = new MessagePackReader(payload);
+    if (reader.NextMessagePackType != MessagePackType.Array || reader.ReadArrayHeader() != 4 ||
+        reader.NextMessagePackType != MessagePackType.Integer || ReadInteger(ref reader) != PacketVersion ||
+        reader.NextMessagePackType != MessagePackType.Integer || ReadInteger(ref reader) <= 0 ||
+        reader.NextMessagePackType != MessagePackType.Integer || ReadInteger(ref reader) <= 0 ||
+        reader.NextMessagePackType != MessagePackType.Array)
+        throw new InvalidDataException("Unsupported command packet");
+
+    var command = new DecodedCommand { FieldCount = reader.ReadArrayHeader(), OutputBit = -1 };
+    for (var field = 0; field < command.FieldCount; field++)
+    {
+        var type = reader.NextMessagePackType;
+        switch (field)
+        {
+            case 0 when type == MessagePackType.String: command.Id = reader.ReadString(); break;
+            case 1 when type == MessagePackType.String: command.TagAddress = reader.ReadString(); break;
+            case 2: command.OutputBit = ReadOutputBit(ref reader); break;
+            case 4 when type == MessagePackType.Integer: command.Expiry = ReadInteger(ref reader); break;
+            case 7 when type == MessagePackType.Boolean: command.RequiresConfirmation = reader.ReadBoolean(); break;
+            case 8 when type == MessagePackType.Boolean: command.Confirmed = reader.ReadBoolean(); break;
+            case 9 when type == MessagePackType.Integer: command.SchemaVersion = ReadInteger(ref reader); break;
+            // Timestamp (ext -1), LeasedUntil, TraceId and unexpected types are skipped.
+            default: reader.Skip(); break;
+        }
+    }
+
+    if (!reader.End)
+        throw new InvalidDataException("Unexpected bytes after the command packet");
+    return command;
+}
+
+
+// ============================================================================
+// STEP 7 OF 9 — TELEMETRY: ON CHANGE + HEARTBEAT + TOKEN BUCKET
+//
+// di.input1 is sent when it changes and re-sent every heartbeatTimeoutSeconds/2
+// so the connection stays online. The token bucket enforces the copied
+// sustainedBatchesPerSecond / burstCapacity. When no token is available only
+// a "pending" flag is kept: the latest value wins, nothing queues.
+// TsUnixMs = 0 asks the platform to stamp the capture time.
+// Only the main loop (STEP 9) touches this state.
+// ============================================================================
+
+double bucketTokens = config.BurstCapacity;
+var bucketUpdated = Stopwatch.GetTimestamp();
+
+bool TakeTelemetryToken()
+{
+    var now = Stopwatch.GetTimestamp();
+    var elapsedSeconds = Stopwatch.GetElapsedTime(bucketUpdated, now).TotalSeconds;
+    bucketTokens = Math.Min(config.BurstCapacity, bucketTokens + elapsedSeconds * config.BatchesPerSecond);
+    bucketUpdated = now;
+    if (bucketTokens >= 1.0)
+    {
+        bucketTokens -= 1.0;
+        return true;
+    }
+    return false;
+}
+
+async Task PublishDigitalInputAsync(int inputValue, CancellationToken cancellationToken)
+{
+    await PublishTelemetryAsync(inputValue, cancellationToken);
+    Console.WriteLine($"Telemetry sent: {InputTagAddress}={inputValue}");
+}
+
+
+// ============================================================================
+// STEP 8 OF 9 — COMMAND VALIDATION, ACTUATION, AND RESULT
+//
+// Order: decode → dedupe by Id (cached result re-sent with a new sequence,
+// no actuation) → validate (field count, schema, address, expiry,
+// confirmation, value) → actuate → cache → publish result.
+// ============================================================================
+
+static string? ValidateCommand(in DecodedCommand command)
+{
+    if (command.FieldCount != 10)
+        return "Command must contain exactly 10 fields";
+    if (command.SchemaVersion != 2)
+        return $"Unsupported command schema version {command.SchemaVersion?.ToString() ?? "(missing)"}";
+    if (command.TagAddress != OutputTagAddress)
+        return $"Unsupported command address: {command.TagAddress ?? "(not a string)"}";
+    if (command.Expiry is not { } expiry || expiry <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+        return "Command expired";
+    if (command.RequiresConfirmation && !command.Confirmed)
+        return "Command requires operator confirmation";
+    if (command.OutputBit is not (0 or 1))
+        return $"{OutputTagAddress} accepts only 0 or 1";
+    return null;
+}
+
+CommandResult ExecuteCommand(in DecodedCommand command)
+{
+    var error = ValidateCommand(command);
+    if (error is not null)
+    {
+        Console.WriteLine($"Command rejected: {error}");
+        return new CommandResult(command.Id!, false, error.Length <= 256 ? error : error[..256], null);
+    }
+
+    WriteDigitalOutput(command.OutputBit);
+    Console.WriteLine($"Command applied: {OutputTagAddress}={command.OutputBit}");
+    return new CommandResult(command.Id!, true, null, command.OutputBit == 1 ? AppliedOne : AppliedZero);
+}
+
+async Task HandleCommandAsync(ReadOnlySequence<byte> payload)
+{
+    var command = DecodeCommand(payload);
+    if (string.IsNullOrEmpty(command.Id) || command.Id.Length > 128)
+        throw new InvalidDataException("Command without a valid Id");
+
+    if (FindCachedResult(command.Id) is { } cached)
+    {
+        Console.WriteLine($"Command redelivery {command.Id}: re-sending cached result");
+        await PublishResultAsync(cached);
+        return;
+    }
+
+    var result = ExecuteCommand(command);
+    RememberResult(result);
+    await PublishResultAsync(result);
+}
+
+
+// ============================================================================
+// STEP 9 OF 9 — MQTT LIFECYCLE, RECONNECT, AND MAIN LOOP
+//
+// The main loop owns the connection: connect → SUBACK check → telemetry.
+// CONNACK 4 (bad credentials) and 5 (not authorized), or a refused command
+// subscription, are permanent: stop instead of hammering the broker. Every
+// other failure reconnects with exponential backoff (1 s → 60 s) and jitter.
+// The session is ready after the commands SUBACK grants QoS 1.
+// ============================================================================
+
+mqttClient.ApplicationMessageReceivedAsync += async eventArgs =>
+{
+    if (eventArgs.ApplicationMessage.Topic != config.CommandsTopic)
+        return;
+    try
+    {
+        await HandleCommandAsync(eventArgs.ApplicationMessage.Payload);
+    }
+    catch (Exception error) // never let a malformed packet stop the client
+    {
+        Console.Error.WriteLine($"Command packet dropped: {error.Message}");
     }
 };
 
-await mqttClient.ConnectAsync(
-    mqttOptions
-);
-
-var authenticationDeadline =
-    DateTimeOffset.UtcNow
-    + TimeSpan.FromSeconds(20);
-
-while (
-    !authenticationState.IsAuthenticated
-    && DateTimeOffset.UtcNow < authenticationDeadline
-)
+mqttClient.DisconnectedAsync += eventArgs =>
 {
-    await Task.Delay(25);
-}
+    if (eventArgs.ClientWasConnected)
+        Console.WriteLine($"MQTT disconnected: {eventArgs.Reason}");
+    return Task.CompletedTask;
+};
 
-if (!authenticationState.IsAuthenticated)
+// Returns null when the session is ready, otherwise whether to retry.
+async Task<bool?> ConnectSessionAsync(CancellationToken cancellationToken)
 {
-    throw new TimeoutException(
-        "SCADALGERIA authentication was not promoted within 20 seconds"
-    );
-}
-
-while (true)
-{
-    if (!authenticationState.IsAuthenticated)
+    try
     {
-        await Task.Delay(250);
-        continue;
-    }
-
-    await PublishDigitalInputTelemetryAsync();
-
-    // One second is only this example's cadence. A real client must obey the
-    // telemetryPolicy in the copied connection configuration.
-    await Task.Delay(1000);
-}
-
-
-// ============================================================================
-// DTOs — NUMERIC MESSAGEPACK KEYS MATCH THE SCADALGERIA WIRE FORMAT
-// ============================================================================
-
-sealed class AuthenticationState
-{
-    // MQTTnet callbacks and the telemetry loop can run concurrently.
-    // A volatile field makes the small authentication gate explicit without
-    // mixing it into the session-key lock used for key material.
-    public volatile bool IsAuthenticated;
-}
-
-sealed class ScadalgeriaConfiguration
-{
-    public required string Host { get; init; }
-    public required int Port { get; init; }
-    public required string ClientId { get; init; }
-    public required string MqttUsername { get; init; }
-    public required string ApiKeyId { get; init; }
-    public required string ApiKeyToken { get; init; }
-    public required string AuthChallengeTopic { get; init; }
-    public required string AuthResponseTopic { get; init; }
-    public required string TelemetryTopic { get; init; }
-    public required string CommandsTopic { get; init; }
-    public required string CommandResultTopic { get; init; }
-}
-
-[MessagePackObject]
-sealed class MqttAuthChallengeDto
-{
-    [Key(0)]
-    public byte[] ServerNonce { get; set; } = [];
-
-    [Key(1)]
-    public long ExpiresAtUnixMs { get; set; }
-}
-
-[MessagePackObject]
-sealed class MqttAuthResponseDto
-{
-    [Key(0)]
-    public byte[] ClientNonce { get; set; } = [];
-
-    [Key(1)]
-    public byte[] Auth { get; set; } = [];
-}
-
-[MessagePackObject]
-sealed class AesGcmEnvelopeDto
-{
-    [Key(0)]
-    public string KeyId { get; set; } = "";
-
-    [Key(1)]
-    public byte[] Nonce { get; set; } = [];
-
-    [Key(2)]
-    public byte[] Ciphertext { get; set; } = [];
-
-    [Key(3)]
-    public byte[] GcmTag { get; set; } = [];
-
-    [Key(4)]
-    public ulong Seq { get; set; }
-
-    [Key(5)]
-    public ulong TsUnixMs { get; set; }
-}
-
-[MessagePackObject]
-sealed class TagFrameDto
-{
-    [Key(0)]
-    public string Address { get; set; } = "";
-
-    [Key(1)]
-    public double? ValNum { get; set; }
-
-    [Key(2)]
-    public string? ValStr { get; set; }
-
-    [Key(3)]
-    public long TsUnixMs { get; set; }
-
-    [Key(4)]
-    public int Quality { get; set; }
-}
-
-[MessagePackObject]
-sealed class TagFrameBatchDto
-{
-    [Key(0)]
-    public List<TagFrameDto> Frames { get; set; } = [];
-
-    [Key(1)]
-    public string? TraceId { get; set; }
-
-    [Key(2)]
-    public int SchemaVersion { get; set; } = 1;
-}
-
-[MessagePackObject]
-sealed class CommandDto
-{
-    [Key(0)]
-    public string Id { get; set; } = "";
-
-    [Key(1)]
-    public string TagAddress { get; set; } = "";
-
-    [Key(2)]
-    public object? Value { get; set; }
-
-    [Key(3)]
-    public DateTime Timestamp { get; set; }
-
-    [Key(4)]
-    public long Expiry { get; set; }
-
-    [Key(5)]
-    public long? LeasedUntil { get; set; }
-
-    [Key(6)]
-    public string? TraceId { get; set; }
-
-    [Key(7)]
-    public bool RequiresConfirmation { get; set; }
-
-    [Key(8)]
-    public bool Confirmed { get; set; }
-
-    [Key(9)]
-    public int SchemaVersion { get; set; } = 2;
-}
-
-[MessagePackObject]
-sealed class CommandResultDto
-{
-    [Key(0)]
-    public string CommandId { get; set; } = "";
-
-    [Key(1)]
-    public bool Success { get; set; }
-
-    [Key(2)]
-    public string? ErrorMessage { get; set; }
-
-    [Key(3)]
-    public string? Data { get; set; }
-
-    [Key(4)]
-    public int SchemaVersion { get; set; } = 1;
-}
-
-
-// ============================================================================
-// DURABLE STATE STORE USED BY THE EXAMPLE
-// ============================================================================
-
-sealed class DeviceStateStore
-{
-    public ulong Sequence { get; set; }
-
-    public Dictionary<string, CommandResultDto> CommandResults { get; set; }
-        = [];
-
-    [System.Text.Json.Serialization.JsonIgnore]
-    public string FilePath { get; private set; } = "";
-
-    public static DeviceStateStore Load(string path)
-    {
-        DeviceStateStore state;
-
-        if (File.Exists(path))
+        var connack = await mqttClient.ConnectAsync(mqttOptions, cancellationToken);
+        if (connack.ResultCode != MqttClientConnectResultCode.Success)
         {
-            state = JsonSerializer.Deserialize<DeviceStateStore>(
-                File.ReadAllText(path)
-            ) ?? new DeviceStateStore();
-        }
-        else
-        {
-            state = new DeviceStateStore();
+            Console.Error.WriteLine($"MQTT CONNECT rejected: {connack.ResultCode}");
+            if (connack.ResultCode is MqttClientConnectResultCode.BadUserNameOrPassword
+                                   or MqttClientConnectResultCode.NotAuthorized)
+            {
+                Console.Error.WriteLine("Check the API-key secret, its scopes and its connection binding");
+                return false;
+            }
+            return true;
         }
 
-        state.FilePath = path;
-
-        return state;
-    }
-
-    public void Save()
-    {
-        var temporaryPath = FilePath + ".tmp";
-
-        File.WriteAllText(
-            temporaryPath,
-            JsonSerializer.Serialize(this)
-        );
-
-        File.Move(
-            temporaryPath,
-            FilePath,
-            overwrite: true
-        );
-    }
-
-    public void TrimCommandResults(int maximum)
-    {
-        while (CommandResults.Count > maximum)
+        Console.WriteLine($"MQTTS connected as {clientId}; subscribing to commands");
+        var suback = await mqttClient.SubscribeAsync(commandSubscription, cancellationToken);
+        if (suback.Items.Count != 1 || suback.Items.First().ResultCode != MqttClientSubscribeResultCode.GrantedQoS1)
         {
-            var oldestKey = CommandResults.Keys.First();
-            CommandResults.Remove(oldestKey);
+            Console.Error.WriteLine("Command subscription refused (does the API key have the 'Read commands' scope?)");
+            await mqttClient.DisconnectAsync();
+            return false;
         }
+
+        Console.WriteLine("Session ready: telemetry and commands enabled");
+        return null;
     }
+    catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+    {
+        Console.Error.WriteLine($"Connect failed: {error.GetBaseException().Message}");
+        return true;
+    }
+}
+
+using var stopping = new CancellationTokenSource();
+Console.CancelKeyPress += (_, eventArgs) =>
+{
+    eventArgs.Cancel = true;
+    stopping.Cancel();
+};
+
+var backoffSeconds = 1.0;
+int? lastSentValue = null;
+var nextHeartbeat = 0L;
+var pending = false;
+
+try
+{
+    while (!stopping.IsCancellationRequested)
+    {
+        if (!mqttClient.IsConnected)
+        {
+            lastSentValue = null; // re-send after every new session
+            var retry = await ConnectSessionAsync(stopping.Token);
+            if (retry == false)
+                break;
+            if (retry == true)
+            {
+                var delay = backoffSeconds + Random.Shared.NextDouble() * backoffSeconds / 2;
+                Console.WriteLine($"Retrying in {delay:F0} s");
+                await Task.Delay(TimeSpan.FromSeconds(delay), stopping.Token);
+                backoffSeconds = Math.Min(backoffSeconds * 2, 60);
+                continue;
+            }
+            backoffSeconds = 1.0;
+        }
+
+        var inputValue = ReadDigitalInput();
+        var now = Stopwatch.GetTimestamp();
+        if (inputValue != lastSentValue || now >= nextHeartbeat)
+            pending = true;
+        if (pending && TakeTelemetryToken())
+        {
+            try
+            {
+                await PublishDigitalInputAsync(inputValue, stopping.Token);
+                lastSentValue = inputValue;
+                pending = false;
+                nextHeartbeat = now + (long)(heartbeatInterval.TotalSeconds * Stopwatch.Frequency);
+            }
+            catch (Exception error) when (!stopping.IsCancellationRequested)
+            {
+                Console.Error.WriteLine($"Telemetry publish failed: {error.Message}");
+            }
+        }
+
+        await Task.Delay(50, stopping.Token); // 20 Hz input sampling; telemetry is still policy-limited
+    }
+}
+catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+{
+    // Ctrl+C
+}
+finally
+{
+    if (mqttClient.IsConnected)
+        await mqttClient.DisconnectAsync();
+    mqttClient.Dispose();
+}
+
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+sealed record ScadalgeriaConfiguration(
+    string Host,
+    int Port,
+    string CaCertificatePem,
+    string Username,
+    string TelemetryTopic,
+    string CommandsTopic,
+    string ResultsTopic,
+    int BatchesPerSecond,
+    int BurstCapacity,
+    int HeartbeatSeconds);
+
+sealed record CommandResult(string CommandId, bool Success, string? ErrorMessage, string? Data);
+
+// Only the fields the example validates; filled by DecodeCommand without reflection.
+struct DecodedCommand
+{
+    public int FieldCount;
+    public string? Id;
+    public string? TagAddress;
+    public int OutputBit;
+    public long? Expiry;
+    public bool RequiresConfirmation;
+    public bool Confirmed;
+    public long? SchemaVersion;
 }

@@ -1,63 +1,177 @@
 /**
- * SCADALGERIA Direct Firmware example — Raspberry Pi 5 / TypeScript
+ * SCADALGERIA Direct Firmware example — Raspberry Pi 5 / TypeScript (Node.js)
  *
- * Complete device-side flow:
+ * This single file demonstrates the complete device-side lifecycle of the
+ * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
+ * packet v2):
  *
- *   1. Load the Connection Copy JSON and the separately supplied API key.
- *   2. Connect with MQTT 3.1.1 and CleanSession=true.
- *   3. Complete the HMAC challenge/response.
- *   4. Derive the per-session AES-256-GCM key.
- *   5. Read BCM17 and publish "di.input1" telemetry.
- *   6. Receive and decrypt "do.output1" commands.
- *   7. Validate + deduplicate before writing BCM27.
- *   8. Publish an encrypted CommandResultDto.
- *   9. Re-authenticate after every reconnect without resetting Seq.
+ *   1. Load the copied firmware configuration (schema v3) and the separately
+ *      supplied API-key secret.
+ *   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
+ *      copied CA.
+ *   3. Authenticate with the CONNECT password (the API-key secret).
+ *   4. Subscribe to the exact commands topic at QoS 1.
+ *   5. Publish the digital input on change and as a heartbeat, within the
+ *      copied telemetry policy.
+ *   6. Receive a digital-output command, deduplicate and validate it, apply it,
+ *      and publish the command result.
+ *   7. Reconnect with exponential backoff and jitter.
  *
- * This file is deliberately written as a readable protocol example. It is not
- * a complete deployment unit and does not include service management, OTA,
- * secret enrollment, watchdogs, or production observability plumbing.
+ * Hardware used by the snippet:
+ *
+ *   BCM17 -> active-low digital input -> SCADALGERIA tag "di.input1"
+ *   BCM27 -> digital output          <- SCADALGERIA tag "do.output1"
+ *
+ * This is a protocol + GPIO reference, not a complete deployment. The
+ * surrounding application owns service management, watchdogs, network
+ * provisioning, OTA, secret provisioning, and production diagnostics.
  */
 
 
 // ============================================================================
 // STEP 1 OF 9 — IMPORTS AND TARGET NOTES
 //
-// mqtt              MQTT 3.1.1 transport
-// @msgpack/msgpack  SCADALGERIA positional MessagePack DTOs
-// node:crypto       HMAC-SHA256, HKDF-SHA256, AES-256-GCM, CSPRNG
-// rpi-io            Raspberry Pi GPIO character-device access
-// node:fs           durable replay sequence + command-result cache
-// ============================================================================
-
-import fs from "node:fs";
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHmac,
-  hkdfSync,
-  randomBytes,
-} from "node:crypto";
-
-import mqtt from "mqtt";
-import { decode, encode } from "@msgpack/msgpack";
-import { RIO } from "rpi-io";
-
-
-// ============================================================================
-// STEP 2 OF 9 — CONNECTION COPY JSON + API KEY SECRET
+//   mqtt              -> MQTT 3.1.1 over TLS (MQTT.js)
+//   @msgpack/msgpack  -> SCADALGERIA MessagePack packets
+//   rpi-io            -> Raspberry Pi 5 GPIO character-device access
 //
-// Save Connection → Copy firmware configuration → Copy JSON as
-// `scadalgeria-connection.json`. The file is non-secret. Supply the API-key
-// secret separately through SCADALGERIA_API_KEY.
+// TLS, the CSPRNG and file access come from Node.js itself.
+// The file is an ES module (package.json "type": "module") written with
+// erasable TypeScript only, so Node.js runs it directly (node main.ts) and
+// tsc --noEmit type-checks it.
 // ============================================================================
 
-type JsonObject = Record<string, unknown>;
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 
-const CONNECTION_CONFIG_FILE =
-  process.env.SCADALGERIA_CONFIG_FILE ?? "scadalgeria-connection.json";
+import type { ConnectionOptions } from "node:tls";
+
+import mqtt, { type IClientOptions } from "mqtt";
+import { Decoder, Encoder } from "@msgpack/msgpack";
+// @ts-expect-error rpi-io ships no TypeScript declarations; it is typed below.
+import { RIO as UntypedRIO } from "rpi-io";
+
+// The four rpi-io calls this file uses (see the rpi-io API reference).
+interface RioLine {
+  read(): number;
+  write(value: 0 | 1): void;
+  close(): void;
+}
+type RioConstructor = new (
+  line: number,
+  mode: "input" | "output",
+  options: { bias?: "disable" | "pull-up" | "pull-down"; value?: 0 | 1 },
+) => RioLine;
+const RIO = UntypedRIO as RioConstructor;
+
+
+// ============================================================================
+// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+//
+//   Connections → your connection → Copy firmware configuration → Download JSON
+//   saves the non-secret "scadalgeria-firmware.json":
+//
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.topics.telemetry / commands / commandResults
+//       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
+//                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
+//       tags[] = { address, dataType, direction [, sourceAddress] }
+//
+// The API-key secret is never in that file. It is the MQTT CONNECT password
+// and comes from the SCADALGERIA_API_KEY environment variable.
+// ============================================================================
+
+const CONFIG_FILE = process.env.SCADALGERIA_CONFIG_FILE || "scadalgeria-firmware.json";
+const CONFIG_SCHEMA = "scadalgeria.direct-firmware.provisioning";
+const CONFIG_SCHEMA_VERSION = 3;
 
 const INPUT_TAG_ADDRESS = "di.input1";
 const OUTPUT_TAG_ADDRESS = "do.output1";
+
+type JsonObject = Record<string, unknown>;
+
+interface FirmwareConfiguration {
+  host: string;
+  port: number;
+  caPem: string;
+  username: string;
+  telemetryTopic: string;
+  commandsTopic: string;
+  resultsTopic: string;
+  batchesPerSecond: number;
+  burstCapacity: number;
+  maxFramesPerBatch: number;
+  heartbeatSeconds: number;
+}
+
+function objectOrEmpty(value: unknown): JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : {};
+}
+
+function requireText(object: JsonObject, key: string): string {
+  const value = object[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`Copied configuration field '${key}' is missing or empty`);
+  }
+  return value;
+}
+
+function requirePositiveInteger(object: JsonObject, key: string): number {
+  const value = object[key];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`Copied configuration field '${key}' must be a positive integer`);
+  }
+  return value;
+}
+
+function requireTag(tags: readonly unknown[], address: string, direction: "Input" | "Output"): void {
+  const matches = tags.map(objectOrEmpty).filter((tag) => tag.address === address);
+  const tag = matches[0];
+  if (matches.length !== 1 || tag?.dataType !== "Boolean" || tag.direction !== direction) {
+    throw new Error(`Configuration must contain exactly one Boolean/${direction} tag '${address}'`);
+  }
+}
+
+function loadConfiguration(): FirmwareConfiguration {
+  const document = objectOrEmpty(JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as unknown);
+  if (document.schema !== CONFIG_SCHEMA || document.schemaVersion !== CONFIG_SCHEMA_VERSION) {
+    throw new Error("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+  }
+
+  const broker = objectOrEmpty(document.mqtt);
+  const topics = objectOrEmpty(broker.topics);
+  const policy = objectOrEmpty(document.telemetryPolicy);
+  const tags = document.tags;
+  if (!Array.isArray(tags)) {
+    throw new Error("Copied configuration field 'tags' must be an array");
+  }
+
+  const port = requirePositiveInteger(broker, "port");
+  if (port > 65535 || port === 1883) {
+    throw new Error("The copied port is not an MQTTS port");
+  }
+  const caPem = requireText(broker, "caCertificatePem");
+  if (!caPem.includes("-----BEGIN CERTIFICATE-----")) {
+    throw new Error("The copied CA certificate is missing");
+  }
+
+  requireTag(tags, INPUT_TAG_ADDRESS, "Input");
+  requireTag(tags, OUTPUT_TAG_ADDRESS, "Output");
+
+  return {
+    host: requireText(broker, "host"),
+    port,
+    caPem,
+    username: requireText(broker, "username"),
+    telemetryTopic: requireText(topics, "telemetry"),
+    commandsTopic: requireText(topics, "commands"),
+    resultsTopic: requireText(topics, "commandResults"),
+    batchesPerSecond: requirePositiveInteger(policy, "sustainedBatchesPerSecond"),
+    burstCapacity: requirePositiveInteger(policy, "burstCapacity"),
+    maxFramesPerBatch: requirePositiveInteger(policy, "maxOrdinaryFramesPerBatch"),
+    heartbeatSeconds: requirePositiveInteger(policy, "heartbeatTimeoutSeconds"),
+  };
+}
 
 function requiredSecret(name: string): string {
   const value = process.env[name];
@@ -65,137 +179,38 @@ function requiredSecret(name: string): string {
   return value;
 }
 
-function requireObject(value: unknown, name: string): JsonObject {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`Copied configuration field '${name}' must be an object`);
-  }
-  return value as JsonObject;
-}
+const CONFIG = loadConfiguration();
+const API_KEY_SECRET = requiredSecret("SCADALGERIA_API_KEY");
 
-function requireString(object: JsonObject, name: string): string {
-  const value = object[name];
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`Copied configuration field '${name}' is missing or invalid`);
-  }
-  return value;
-}
+// One cryptographically random ClientId per running process; reused on reconnect.
+const CLIENT_ID = "scada-" + randomBytes(8).toString("hex");
 
-function requireBooleanTag(manifest: JsonObject, address: string, direction: string): void {
-  const tags = Array.isArray(manifest.tags) ? manifest.tags : [];
-  const matches = tags.filter((tag) => {
-    const item = requireObject(tag, "tags[]");
-    return item.address === address;
-  }).map((tag) => requireObject(tag, "tags[]"));
-
-  if (matches.length !== 1 || matches[0].dataType !== "Boolean" || matches[0].direction !== direction) {
-    throw new Error(`Tag '${address}' must exist exactly once as Boolean/${direction}`);
-  }
-}
-
-function createUniqueClientId(): string {
-  return `scada-${randomBytes(8).toString("hex")}`;
-}
-
-function resolveClientTopic(template: string, clientId: string): string {
-  if ((template.match(/\{clientId\}/g) ?? []).length !== 1) {
-    throw new Error("Authentication topic template must contain exactly one {clientId}");
-  }
-  return template.replace("{clientId}", clientId);
-}
-
-function loadConnectionConfiguration() {
-  const manifest = requireObject(
-    JSON.parse(fs.readFileSync(CONNECTION_CONFIG_FILE, "utf8")),
-    "root",
-  );
-
-  if (manifest.schema !== "scadalgeria.direct-firmware.connection" || manifest.schemaVersion !== 1) {
-    throw new Error("Unsupported SCADALGERIA connection configuration schema");
-  }
-
-  const connection = requireObject(manifest.connection, "connection");
-  const identity = requireObject(manifest.identity, "identity");
-  const mqttConfig = requireObject(manifest.mqtt, "mqtt");
-  const broker = requireObject(mqttConfig.broker, "mqtt.broker");
-  const topics = requireObject(mqttConfig.topics, "mqtt.topics");
-  const qos = requireObject(mqttConfig.qos, "mqtt.qos");
-  const authentication = requireObject(manifest.authentication, "authentication");
-  const encryption = requireObject(manifest.encryption, "encryption");
-  const kdf = requireObject(encryption.sessionKeyDerivation, "encryption.sessionKeyDerivation");
-  const secrets = requireObject(manifest.secrets, "secrets");
-
-  if (connection.enabled !== true) throw new Error("The copied Connection is disabled");
-  if (mqttConfig.protocol !== "3.1.1" || mqttConfig.cleanSession !== true) {
-    throw new Error("This example requires MQTT 3.1.1 with cleanSession=true");
-  }
-  if (broker.transport !== "tcp") throw new Error("Unsupported copied MQTT transport");
-  if (mqttConfig.clientIdRequirement !== "unique-per-active-session") throw new Error("Unsupported clientIdRequirement");
-  if (qos.telemetry !== 1 || qos.commands !== 1 || qos.commandResults !== 1) {
-    throw new Error("This example requires copied telemetry/command/result QoS values of 1");
-  }
-  if (authentication.scheme !== "HMAC-SHA256" || encryption.scheme !== "AES-256-GCM") {
-    throw new Error("Unsupported authentication/encryption contract");
-  }
-  if (kdf.algorithm !== "HKDF-SHA256" || kdf.info !== "SCADA-ENC-v1") {
-    throw new Error("Unsupported session-key derivation contract");
-  }
-  if (secrets.apiKeySecretIncluded !== false) throw new Error("Connection Copy JSON must never contain the API-key secret");
-
-  requireBooleanTag(manifest, INPUT_TAG_ADDRESS, "Input");
-  requireBooleanTag(manifest, OUTPUT_TAG_ADDRESS, "Output");
-
-  const clientId = createUniqueClientId();
-
-  return {
-    host: requireString(broker, "host"),
-    port: Number(broker.port),
-    clientId,
-    mqttUsername: requireString(mqttConfig, "username"),
-    keyId: requireString(identity, "keyId"),
-    apiToken: requiredSecret("SCADALGERIA_API_KEY"),
-    authChallengeTopic: resolveClientTopic(requireString(topics, "authenticationChallenge"), clientId),
-    authResponseTopic: resolveClientTopic(requireString(topics, "authenticationResponse"), clientId),
-    telemetryTopic: requireString(topics, "telemetry"),
-    commandsTopic: requireString(topics, "commands"),
-    commandResultTopic: requireString(topics, "commandResults"),
-  };
-}
-
-const configuration = loadConnectionConfiguration();
+// Topics are resolved once and used verbatim; never rebuild them by hand.
+const TELEMETRY_TOPIC = CONFIG.telemetryTopic;
+const COMMANDS_TOPIC = CONFIG.commandsTopic;
+const RESULTS_TOPIC = CONFIG.resultsTopic;
+const HEARTBEAT_INTERVAL_MS = (CONFIG.heartbeatSeconds * 1000) / 2;
 
 
 // ============================================================================
-//
 // STEP 3 OF 9 — LOCAL DIGITAL I/O
 //
-// BCM17 is an active-low switch input using a pull-up.
-// BCM27 is the digital output controlled by "do.output1".
+//   BCM17 -> input with internal pull-up, switch to GND (active low)
+//   BCM27 -> output, drive only a logic input or a current-limited LED
 //
-// Verify the actual Raspberry Pi 5 GPIO chip/permissions on the deployment.
-// Only connect a safe logic input, current-limited LED, or isolated driver to
-// the output pin. Never drive industrial loads directly from the Pi GPIO.
+// Verify the Raspberry Pi 5 GPIO chip and permissions on the target image.
+// Never drive industrial loads directly from the Pi GPIO.
 // ============================================================================
 
 const INPUT_GPIO = 17;
 const OUTPUT_GPIO = 27;
 
-const digitalInput = new RIO(
-  INPUT_GPIO,
-  "input",
-  { bias: "pull-up" },
-);
-
-const digitalOutput = new RIO(
-  OUTPUT_GPIO,
-  "output",
-  { value: 0 },
-);
+const digitalInput = new RIO(INPUT_GPIO, "input", { bias: "pull-up" });
+const digitalOutput = new RIO(OUTPUT_GPIO, "output", { value: 0 });
 
 function readDigitalInput(): 0 | 1 {
-  const rawValue = digitalInput.read();
-
   // Active-low switch: 0 V means asserted.
-  return rawValue === 0 ? 1 : 0;
+  return digitalInput.read() === 0 ? 1 : 0;
 }
 
 function writeDigitalOutput(value: 0 | 1): void {
@@ -204,818 +219,393 @@ function writeDigitalOutput(value: 0 | 1): void {
 
 
 // ============================================================================
-// STEP 4 OF 9 — DURABLE DEVICE STATE
+// STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded)
 //
-// Envelope Seq is replay/order state and must survive process restarts and
-// MQTT reconnects. Persist the incremented value before using it.
+// Sequence must keep increasing for the life of the device: the platform
+// discards a Sequence it has already seen. With a
+// UTC-synchronized clock this needs no disk writes:
 //
-// Command results are cached by CommandDto.Id so normal QoS-1 redelivery does
-// not execute the same set-state output twice.
+//     seq = max(lastSeq + 1, currentUnixMs)
+//
+// Unix milliseconds stay far below Number.MAX_SAFE_INTEGER, so a plain number
+// is exact here.
+//
+// The command-result cache answers QoS-1 redelivery without actuating twice.
+// A Map keeps insertion order: O(1) lookup, insert and oldest-first eviction.
+// It lives in RAM: fine for this idempotent set-state output. A non-idempotent
+// actuator needs a durable command journal.
 // ============================================================================
 
-const STATE_FILE = ".scadalgeria-state.json";
 const MAX_CACHED_RESULTS = 64;
 
-function loadDeviceState() {
-  if (!fs.existsSync(STATE_FILE)) {
-    return {
-      seq: "0",
-      results: {},
-    };
-  }
+// CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]
+type CommandResult = [
+  commandId: string,
+  success: boolean,
+  errorMessage: string | null,
+  data: string | null,
+  schemaVersion: bigint,
+];
 
-  return JSON.parse(
-    fs.readFileSync(
-      STATE_FILE,
-      "utf8",
-    ),
-  );
+let lastSequence = 0;
+const cachedResults = new Map<string, CommandResult>();
+
+function nextSequence(): number {
+  lastSequence = Math.max(lastSequence + 1, Date.now());
+  return lastSequence;
 }
 
-type CommandResult = [string, boolean, string | null, string | null, number];
+function rememberResult(commandId: string, result: CommandResult): void {
+  cachedResults.set(commandId, result);
+  if (cachedResults.size > MAX_CACHED_RESULTS) {
+    const oldestId = cachedResults.keys().next().value;
+    if (oldestId !== undefined) cachedResults.delete(oldestId);
+  }
+}
 
-type DeviceState = {
-  seq: string;
-  results: Record<string, CommandResult>;
+
+// ============================================================================
+// STEP 5 OF 9 — TLS + MQTT 3.1.1 SESSION SETTINGS
+//
+//   MQTT 3.1.1 (protocolVersion 4), CleanSession=true, keep-alive 60 s
+//   TLS 1.2+ trusting only the copied CA (passed from memory), hostname verified
+//   username = copied mqtt.username, password = API-key secret
+//
+// There is no plaintext fallback and no "insecure" switch. MQTT.js's own
+// reconnect timer is fixed-period, so it is disabled (reconnectPeriod: 0) and
+// STEP 9 schedules reconnects with exponential backoff and jitter instead.
+// ============================================================================
+
+// MQTT.js passes these options to tls.connect(); minVersion is a Node.js TLS option.
+const MQTT_OPTIONS: IClientOptions & Pick<ConnectionOptions, "minVersion"> = {
+  protocol: "mqtts",
+  host: CONFIG.host,
+  port: CONFIG.port,
+  protocolVersion: 4,
+  clean: true,
+  keepalive: 60,
+  clientId: CLIENT_ID,
+  username: CONFIG.username,
+  password: API_KEY_SECRET,
+
+  ca: CONFIG.caPem,
+  rejectUnauthorized: true,
+  servername: CONFIG.host,
+  minVersion: "TLSv1.2",
+
+  reconnectPeriod: 0,   // backoff is implemented in STEP 9
+  resubscribe: false,   // the commands subscription is made (and checked) on every CONNACK
+  connectTimeout: 30_000,
 };
 
-let deviceState: DeviceState = loadDeviceState() as DeviceState;
 
-function saveDeviceState(): void {
-  const temporaryFile = `${STATE_FILE}.tmp`;
+// ============================================================================
+// STEP 6 OF 9 — MESSAGEPACK PACKET v2 CODEC
+//
+//   Packet        = [ 2, Sequence:uint64, TransmitTimestampUnixMs:uint64, Body ]
+//   TagFrameBatch = [ Frames, TraceId|nil, 1 ]
+//   TagFrame      = [ Address, ValNum|nil, ValStr|nil, TsUnixMs, Quality ]
+//   Command       = [ Id, TagAddress, Value, Timestamp(ext -1), Expiry,
+//                     LeasedUntil|nil, TraceId|nil, RequiresConfirmation,
+//                     Confirmed, 2 ]
+//   CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]
+//
+// Body is a nested native MessagePack value, never a byte string.
+//
+// One reused Encoder with a single, explicit type rule:
+//   JavaScript number -> float64 (0xcb)   used only for ValNum
+//   JavaScript bigint -> integer          every other integer field
+// so ValNum 0/1 is always float64 as the platform requires.
+// Encoder.encode() returns a fresh copy of its internal buffer; MQTT.js keeps
+// QoS-1 payloads for retransmission, so that copy is exactly what it needs and
+// is wrapped as a Buffer without copying again.
+// One reused Decoder reads commands; the Timestamp extension (type -1) is
+// decoded to a Date by the library and is not used.
+// ============================================================================
 
-  fs.writeFileSync(
-    temporaryFile,
-    JSON.stringify(deviceState),
-  );
+const PACKET_VERSION = 2;
+const MAX_PACKET_BYTES = 1_048_576;
+const QUALITY_GOOD = 192n;
 
-  fs.renameSync(
-    temporaryFile,
-    STATE_FILE,
-  );
+// TagFrame = [ Address, ValNum, ValStr, TsUnixMs, Quality ]; TagFrameBatch = [ Frames, TraceId, 1 ]
+type TagFrame = [address: string, valNum: number, valStr: null, tsUnixMs: bigint, quality: bigint];
+type TagFrameBatch = [frames: TagFrame[], traceId: null, schemaVersion: bigint];
+type PacketBody = TagFrameBatch | CommandResult;
+type Packet = [version: bigint, sequence: bigint, timestampMs: bigint, body: PacketBody | null];
+
+const encoder = new Encoder({ useBigInt64: true, forceIntegerToFloat: true });
+const decoder = new Decoder({ useBigInt64: true });
+
+// Reused outer packet: only Sequence, Timestamp and Body change per message.
+const outgoingPacket: Packet = [BigInt(PACKET_VERSION), 0n, 0n, null];
+
+function encodePacket(body: PacketBody): Buffer {
+  outgoingPacket[1] = BigInt(nextSequence());
+  outgoingPacket[2] = BigInt(Date.now());
+  outgoingPacket[3] = body;
+  const bytes = encoder.encode(outgoingPacket);
+  outgoingPacket[3] = null;
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
-function reserveNextSequence(): bigint {
-  const nextValue = BigInt(deviceState.seq) + 1n;
-
-  deviceState.seq = nextValue.toString();
-
-  saveDeviceState();
-
-  return nextValue;
+// number or bigint integer -> number; anything else -> null
+function integerValue(value: unknown): number | null {
+  if (typeof value === "number") return Number.isInteger(value) ? value : null;
+  if (typeof value === "bigint") return Number(value);
+  return null;
 }
 
-function getCachedCommandResult(commandId: string): CommandResult | null {
-  return deviceState.results[commandId] ?? null;
-}
-
-function rememberCommandResult(commandId: string, commandResult: CommandResult): void {
-  deviceState.results[commandId] = commandResult;
-
-  const ids = Object.keys(deviceState.results);
-
-  while (ids.length > MAX_CACHED_RESULTS) {
-    const oldestId = ids.shift();
-
-    if (oldestId) {
-      delete deviceState.results[oldestId];
-    }
+function decodeCommand(payload: Buffer): unknown[] {
+  if (payload.length === 0 || payload.length > MAX_PACKET_BYTES) {
+    throw new Error("Command packet is empty or too large");
   }
-
-  saveDeviceState();
-}
-
-
-// ============================================================================
-// STEP 5 OF 9 — AUTHENTICATION CRYPTOGRAPHY AND SESSION STATE
-//
-// Authentication challenge:
-//
-//   [ ServerNonce:bin16, ExpiresAtUnixMs:int64 ]
-//
-// Authentication proof:
-//
-//   HMAC-SHA256(
-//       key     = UTF8(fullApiKeyToken),
-//       message = ServerNonce || ClientNonce || UTF8(ClientId)
-//   )
-//
-// Authentication response:
-//
-//   [ ClientNonce:bin16, Auth:bin32 ]
-//
-// Session key:
-//
-//   HKDF-SHA256(
-//       IKM    = UTF8(fullApiKeyToken),
-//       salt   = ServerNonce || ClientNonce,
-//       info   = UTF8("SCADA-ENC-v1"),
-//       length = 32
-//   )
-// ============================================================================
-
-let sessionKey: Buffer | null = null;
-let authenticated = false;
-
-function packMessagePack(value: unknown): Buffer {
-  return Buffer.from(
-    encode(
-      value,
-      { useBigInt64: true },
-    ),
-  );
-}
-
-function unpackMessagePack(payload: Uint8Array): unknown {
-  return decode(
-    payload,
-    { useBigInt64: true },
-  );
-}
-
-function currentUnixMilliseconds(): bigint {
-  return BigInt(Date.now());
-}
-
-function requireNonNegativeInteger(value: unknown, fieldName: string): bigint {
+  const packet: unknown = decoder.decode(payload);
   if (
-    typeof value === "bigint"
-    && value >= 0n
+    !Array.isArray(packet)
+    || packet.length !== 4
+    || integerValue(packet[0]) !== PACKET_VERSION
+    || !((integerValue(packet[1]) ?? 0) > 0)
+    || !((integerValue(packet[2]) ?? 0) > 0)
+    || !Array.isArray(packet[3])
   ) {
-    return value;
+    throw new Error("Unsupported command packet");
   }
-
-  if (
-    typeof value === "number"
-    && Number.isSafeInteger(value)
-    && value >= 0
-  ) {
-    return BigInt(value);
-  }
-
-  throw new Error(`${fieldName} must be a non-negative integer`);
+  return packet[3] as unknown[];
 }
 
-function deriveSessionKey(serverNonce: Buffer, clientNonce: Buffer): Buffer {
-  return Buffer.from(
-    hkdfSync(
-      "sha256",
-      Buffer.from(configuration.apiToken, "utf8"),
-      Buffer.concat([
-        serverNonce,
-        clientNonce,
-      ]),
-      Buffer.from("SCADA-ENC-v1", "utf8"),
-      32,
-    ),
-  );
-}
-
-function buildAuthenticationProof(serverNonce: Buffer, clientNonce: Buffer): Buffer {
-  const proofMessage = Buffer.concat([
-    serverNonce,
-    clientNonce,
-    Buffer.from(configuration.clientId, "utf8"),
-  ]);
-
-  return createHmac(
-    "sha256",
-    Buffer.from(configuration.apiToken, "utf8"),
-  )
-    .update(proofMessage)
-    .digest();
-}
-
-function clearAuthenticatedSession(): void {
-  sessionKey = null;
-  authenticated = false;
+function publishPacket(topic: string, body: PacketBody): void {
+  mqttClient.publish(topic, encodePacket(body), { qos: 1, retain: false }, (error) => {
+    if (error) console.error(`MQTT publish failed: ${error.message}`);
+  });
 }
 
 
 // ============================================================================
-// STEP 6 OF 9 — MESSAGEPACK DTOs AND AES-256-GCM ENVELOPE
+// STEP 7 OF 9 — TELEMETRY: ON CHANGE + HEARTBEAT + TOKEN BUCKET
 //
-// AesGcmEnvelopeDto:
-//
-//   [0] KeyId
-//   [1] Nonce        12 random bytes
-//   [2] Ciphertext
-//   [3] GcmTag       16 bytes
-//   [4] Seq          durable uint64
-//   [5] TsUnixMs     current UTC milliseconds
-//
-// AAD is exactly:
-//
-//   UInt64BE(Seq) || UInt64BE(TsUnixMs)
-//
-// The nonce is cryptographically random for every envelope. Do not confuse it
-// with Seq; reconnecting creates a new session key but does NOT reset Seq.
+// di.input1 is sent when it changes and re-sent every heartbeatTimeoutSeconds/2
+// so the connection stays online. The token bucket enforces the copied
+// sustainedBatchesPerSecond / burstCapacity. When no token is available only
+// a "pending" flag is kept: the latest value wins, nothing queues.
+// TsUnixMs = 0 asks the platform to stamp the capture time.
+// The frame and batch arrays are allocated once and updated in place.
 // ============================================================================
 
-function buildEnvelopeAad(sequence: bigint, timestampMs: bigint): Buffer {
-  const aad = Buffer.alloc(16);
+let bucketTokens = CONFIG.burstCapacity;
+let bucketUpdatedMs = performance.now();
 
-  aad.writeBigUInt64BE(
-    sequence,
-    0,
+function takeTelemetryToken(): boolean {
+  const nowMs = performance.now();
+  bucketTokens = Math.min(
+    CONFIG.burstCapacity,
+    bucketTokens + ((nowMs - bucketUpdatedMs) / 1000) * CONFIG.batchesPerSecond,
   );
-
-  aad.writeBigUInt64BE(
-    timestampMs,
-    8,
-  );
-
-  return aad;
+  bucketUpdatedMs = nowMs;
+  if (bucketTokens >= 1) {
+    bucketTokens -= 1;
+    return true;
+  }
+  return false;
 }
 
-function encryptScadalgeriaPayload(innerMessage: unknown[]): Buffer {
-  if (!sessionKey) {
-    throw new Error("SCADALGERIA session is not authenticated");
-  }
+const inputFrame: TagFrame = [INPUT_TAG_ADDRESS, 0, null, 0n, QUALITY_GOOD];
+const telemetryBatch: TagFrameBatch = [[inputFrame], null, 1n];
 
-  const sequence = reserveNextSequence();
-  const timestampMs = currentUnixMilliseconds();
-  const nonce = randomBytes(12);
-
-  const aad = buildEnvelopeAad(
-    sequence,
-    timestampMs,
-  );
-
-  const cipher = createCipheriv(
-    "aes-256-gcm",
-    sessionKey,
-    nonce,
-    { authTagLength: 16 },
-  );
-
-  cipher.setAAD(aad);
-
-  const ciphertext = Buffer.concat([
-    cipher.update(
-      packMessagePack(innerMessage),
-    ),
-    cipher.final(),
-  ]);
-
-  const gcmTag = cipher.getAuthTag();
-
-  return packMessagePack([
-    configuration.keyId,
-    nonce,
-    ciphertext,
-    gcmTag,
-    sequence,
-    timestampMs,
-  ]);
-}
-
-function decryptScadalgeriaPayload(encryptedPayload: Uint8Array): unknown {
-  if (!sessionKey) {
-    throw new Error("SCADALGERIA session is not authenticated");
-  }
-
-  const envelope = unpackMessagePack(
-    encryptedPayload,
-  );
-
-  if (
-    !Array.isArray(envelope)
-    || envelope.length !== 6
-  ) {
-    throw new Error("Malformed SCADALGERIA encrypted envelope");
-  }
-
-  const [
-    keyId,
-    nonceValue,
-    ciphertextValue,
-    tagValue,
-    sequenceValue,
-    timestampValue,
-  ] = envelope;
-
-  if (keyId !== configuration.keyId) {
-    throw new Error("Encrypted envelope KeyId does not match this credential");
-  }
-
-  if (!(nonceValue instanceof Uint8Array) || nonceValue.length !== 12) {
-    throw new Error("Encrypted envelope nonce must be 12 bytes");
-  }
-
-  if (!(ciphertextValue instanceof Uint8Array)) {
-    throw new Error("Encrypted envelope ciphertext must be binary");
-  }
-
-  if (!(tagValue instanceof Uint8Array) || tagValue.length !== 16) {
-    throw new Error("Encrypted envelope GCM tag must be 16 bytes");
-  }
-
-  const sequence = requireNonNegativeInteger(
-    sequenceValue,
-    "Envelope Seq",
-  );
-
-  const timestampMs = requireNonNegativeInteger(
-    timestampValue,
-    "Envelope TsUnixMs",
-  );
-
-  const decipher = createDecipheriv(
-    "aes-256-gcm",
-    sessionKey,
-    Buffer.from(nonceValue),
-    { authTagLength: 16 },
-  );
-
-  decipher.setAAD(
-    buildEnvelopeAad(
-      sequence,
-      timestampMs,
-    ),
-  );
-
-  decipher.setAuthTag(
-    Buffer.from(tagValue),
-  );
-
-  const plaintext = Buffer.concat([
-    decipher.update(
-      Buffer.from(ciphertextValue),
-    ),
-    decipher.final(),
-  ]);
-
-  return unpackMessagePack(
-    plaintext,
-  );
-}
-
-function publishEncryptedMessage(topic: string, innerMessage: unknown[]): void {
-  const payload = encryptScadalgeriaPayload(
-    innerMessage,
-  );
-
-  mqttClient.publish(
-    topic,
-    payload,
-    {
-      qos: 1,
-      retain: false,
-    },
-    (error) => {
-      if (error) {
-        console.error(
-          "MQTT publish failed locally:",
-          error.message,
-        );
-      }
-    },
-  );
+function publishDigitalInput(value: 0 | 1): void {
+  inputFrame[1] = value; // number -> float64 0.0 / 1.0
+  publishPacket(TELEMETRY_TOPIC, telemetryBatch);
+  console.log(`Telemetry sent: ${INPUT_TAG_ADDRESS}=${value}`);
 }
 
 
 // ============================================================================
-// STEP 7 OF 9 — MQTT HELPERS, AUTHENTICATION, AND TELEMETRY
+// STEP 8 OF 9 — COMMAND VALIDATION, ACTUATION, AND RESULT
 //
-// TagFrameDto:
-//
-//   [ "di.input1", ValNum, null, 0, 192 ]
-//
-// Quality 192 means Good.
-// Frame TsUnixMs=0 asks the Direct Firmware path to stamp capture time.
-// The encrypted envelope timestamp still uses current UTC milliseconds.
-//
-// TagFrameBatchDto:
-//
-//   [ [TagFrameDto], null, 1 ]
+// Order: decode → dedupe by Id (cached result re-sent, no actuation) →
+// validate (fields, schema, address, expiry, confirmation, value) → actuate →
+// cache → publish result.
 // ============================================================================
 
-function publishDigitalInputTelemetry(): void {
-  const inputValue = readDigitalInput();
-
-  const tagFrame = [
-    INPUT_TAG_ADDRESS,
-    Number(inputValue),
-    null,
-    0,
-    192,
-  ];
-
-  const tagFrameBatch = [
-    [tagFrame],
-    null,
-    1,
-  ];
-
-  publishEncryptedMessage(
-    configuration.telemetryTopic,
-    tagFrameBatch,
-  );
-
-  console.log(
-    `Telemetry sent: ${INPUT_TAG_ADDRESS}=${inputValue}`,
-  );
-}
-
-
-// ============================================================================
-// STEP 8 OF 9 — COMMAND VALIDATION, LOCAL ACTUATION, AND COMMAND RESULT
-//
-// CommandDto:
-//
-//   [
-//     Id,
-//     TagAddress,
-//     Value,
-//     Timestamp,
-//     ExpiryEpochSeconds,
-//     LeasedUntil,
-//     TraceId,
-//     RequiresConfirmation,
-//     Confirmed,
-//     2,
-//   ]
-//
-// CommandResultDto:
-//
-//   [ CommandId, Success, ErrorMessage, Data, 1 ]
-// ============================================================================
+const APPLIED_DATA = ['{"appliedValue":0}', '{"appliedValue":1}'] as const;
 
 function parseOutputBit(value: unknown): 0 | 1 {
-  if (value === true || value === 1 || value === 1n) {
-    return 1;
-  }
-
-  if (value === false || value === 0 || value === 0n) {
-    return 0;
-  }
-
-  throw new Error("do.output1 accepts only 0 or 1");
+  if (value === true || value === 1 || value === 1n) return 1;
+  if (value === false || value === 0 || value === 0n) return 0;
+  throw new Error(`${OUTPUT_TAG_ADDRESS} accepts only 0 or 1`);
 }
 
-function executeOutputCommand(command: unknown[]): CommandResult {
+function executeCommand(commandId: string, command: readonly unknown[]): CommandResult {
   if (command.length !== 10) {
-    throw new Error("CommandDto must contain exactly 10 fields");
+    throw new Error("Command must contain exactly 10 fields");
   }
-
-  const commandId = command[0];
-  const tagAddress = command[1];
-  const commandValue = command[2];
-
-  const expiryEpochSeconds = requireNonNegativeInteger(
-    command[4],
-    "Command Expiry",
-  );
-
-  const requiresConfirmation = command[7];
-  const confirmed = command[8];
-
-  const schemaVersion = requireNonNegativeInteger(
-    command[9],
-    "Command SchemaVersion",
-  );
-
-  if (typeof commandId !== "string" || commandId.length === 0) {
-    throw new Error("Command Id must be a non-empty string");
+  const [, address, value, , expiry, , , requiresConfirmation, confirmed, schema] = command;
+  if (integerValue(schema) !== 2) {
+    throw new Error(`Unsupported command schema version ${schema}`);
   }
-
-  if (typeof tagAddress !== "string") {
-    throw new Error("Command TagAddress must be a string");
+  if (address !== OUTPUT_TAG_ADDRESS) {
+    throw new Error(`Unsupported command address: ${address}`);
   }
-
-  if (
-    typeof requiresConfirmation !== "boolean"
-    || typeof confirmed !== "boolean"
-  ) {
-    throw new Error("Command confirmation fields must be booleans");
-  }
-
-  if (schemaVersion !== 2n) {
-    throw new Error(`Unsupported CommandDto schema version: ${schemaVersion}`);
-  }
-
-  if (tagAddress !== OUTPUT_TAG_ADDRESS) {
-    throw new Error(`Unsupported command address: ${tagAddress}`);
-  }
-
-  const nowEpochSeconds = BigInt(
-    Math.floor(Date.now() / 1000),
-  );
-
-  if (expiryEpochSeconds <= nowEpochSeconds) {
+  const expirySeconds = integerValue(expiry);
+  if (expirySeconds === null || expirySeconds <= Math.floor(Date.now() / 1000)) {
     throw new Error("Command expired");
   }
-
-  if (requiresConfirmation && !confirmed) {
+  if (requiresConfirmation === true && confirmed !== true) {
     throw new Error("Command requires operator confirmation");
   }
 
-  const outputValue = parseOutputBit(
-    commandValue,
-  );
-
-  writeDigitalOutput(
-    outputValue,
-  );
-
-  console.log(
-    `Command applied: ${OUTPUT_TAG_ADDRESS}=${outputValue}`,
-  );
-
-  return [
-    commandId,
-    true,
-    null,
-    JSON.stringify({
-      appliedValue: outputValue,
-    }),
-    1,
-  ];
+  const outputValue = parseOutputBit(value);
+  writeDigitalOutput(outputValue);
+  console.log(`Command applied: ${OUTPUT_TAG_ADDRESS}=${outputValue}`);
+  return [commandId, true, null, APPLIED_DATA[outputValue], 1n];
 }
 
-function handleScadalgeriaCommand(encryptedPayload: Uint8Array): void {
-  const commandValue = decryptScadalgeriaPayload(
-    encryptedPayload,
-  );
-
-  if (!Array.isArray(commandValue)) {
-    throw new Error("Decrypted command is not a MessagePack array");
-  }
-
-  const command = commandValue;
-
-
-  if (
-    command.length === 0
-    || typeof command[0] !== "string"
-    || command[0].length === 0
-  ) {
-    throw new Error("Malformed command does not contain a valid CommandId");
-  }
-
+function handleCommand(payload: Buffer): void {
+  const command = decodeCommand(payload);
   const commandId = command[0];
-  const cachedResult = getCachedCommandResult(commandId);
+  if (typeof commandId !== "string" || commandId.length === 0 || commandId.length > 128) {
+    throw new Error("Command without a valid Id");
+  }
 
-  if (cachedResult) {
-    console.log(
-      `Command redelivery detected: ${commandId}; returning cached result`,
-    );
-
-    publishEncryptedMessage(
-      configuration.commandResultTopic,
-      cachedResult,
-    );
-
+  const cached = cachedResults.get(commandId);
+  if (cached !== undefined) {
+    console.log(`Command redelivery ${commandId}: re-sending cached result`);
+    publishPacket(RESULTS_TOPIC, cached);
     return;
   }
 
-  let commandResult: CommandResult;
-
+  let result: CommandResult;
   try {
-    commandResult = executeOutputCommand(
-      command,
-    );
+    result = executeCommand(commandId, command);
   } catch (error) {
-    const message = error instanceof Error
-      ? error.message
-      : String(error);
-
-    commandResult = [
-      commandId,
-      false,
-      message.slice(0, 256),
-      null,
-      1,
-    ];
-
-    console.warn(
-      `Command rejected: ${message}`,
-    );
+    const message = error instanceof Error ? error.message : String(error);
+    result = [commandId, false, message.slice(0, 256), null, 1n];
+    console.log(`Command rejected: ${message}`);
   }
 
-  rememberCommandResult(
-    commandId,
-    commandResult,
-  );
-
-  publishEncryptedMessage(
-    configuration.commandResultTopic,
-    commandResult,
-  );
+  rememberResult(commandId, result);
+  publishPacket(RESULTS_TOPIC, result);
 }
 
 
 // ============================================================================
-// STEP 9 OF 9 — MQTT 3.1.1 LIFECYCLE, RECONNECT, AND MAIN LOOP
+// STEP 9 OF 9 — MQTT LIFECYCLE, RECONNECT, AND MAIN LOOP
 //
-// MQTT.js is explicitly forced to protocolVersion=4 (MQTT 3.1.1).
-// `clean: true` matches the SCADALGERIA requirement.
-//
-// On every reconnect:
-//
-//   old session key is discarded
-//   authenticated=false
-//   only authChallenge is subscribed
-//   challenge/response runs again
-//
-// Telemetry is never sent while authentication is incomplete.
+// CONNACK 4 (bad credentials) and 5 (not authorized) are permanent: stop
+// instead of hammering the broker. A refused command subscription (0x80, the
+// key lacks the 'Read commands' scope) also stops. Every other failure, including
+// CONNACK 3 (server unavailable / rate limited), reconnects after
+// 1 s → 2 s → … → 60 s plus jitter. The session is ready after the commands
+// SUBACK grants QoS 1; the backoff resets only then.
 // ============================================================================
 
-const mqttClient = mqtt.connect(
-  `mqtt://${configuration.host}:${configuration.port}`,
-  {
-    clientId: configuration.clientId,
-    username: configuration.mqttUsername,
-    password: "",
-    protocolVersion: 4,
-    clean: true,
+const PERMANENT_CONNACK: ReadonlySet<number> = new Set([4, 5]);
+const MIN_BACKOFF_MS = 1_000;
+const MAX_BACKOFF_MS = 60_000;
 
-    // Keep reconnects bounded. Production clients should use the strongest
-    // exponential-backoff + jitter strategy available in the surrounding app.
-    reconnectPeriod: 5000,
-  },
-);
+let sessionReady = false;
+let stopped = false;
+let backoffMs = MIN_BACKOFF_MS;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
-mqttClient.on(
-  "connect",
-  () => {
-    clearAuthenticatedSession();
+const mqttClient = mqtt.connect(MQTT_OPTIONS);
 
-    console.log(
-      "MQTT connected; waiting for a fresh SCADALGERIA challenge",
-    );
+function stopDevice(reason: string): void {
+  if (stopped) return;
+  stopped = true;
+  sessionReady = false;
+  console.error(`Stopping: ${reason}`);
+  clearInterval(sampleTimer);
+  clearTimeout(reconnectTimer);
+  mqttClient.end(true);
+  digitalInput.close();
+  digitalOutput.close();
+  process.exitCode = 1;
+}
 
-    mqttClient.subscribe(
-      configuration.authChallengeTopic,
-      { qos: 1 },
-      (error, grants) => {
-        if (
-          error
-          || !grants
-          || grants.length !== 1
-          || grants[0].qos !== 1
-        ) {
-          console.error(
-            "Pre-auth challenge subscription was not granted at QoS 1",
-          );
+function scheduleReconnect(): void {
+  if (stopped || reconnectTimer !== undefined) return;
+  const delayMs = backoffMs + Math.random() * (backoffMs / 2);
+  backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+  console.log(`Reconnecting in ${(delayMs / 1000).toFixed(1)} s`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    if (!stopped) mqttClient.reconnect();
+  }, delayMs);
+}
 
-          mqttClient.end(true);
-        }
-      },
-    );
-  },
-);
-
-mqttClient.on(
-  "close",
-  () => {
-    clearAuthenticatedSession();
-  },
-);
-
-mqttClient.on(
-  "message",
-  (topic, payload) => {
-    try {
-      if (topic === configuration.authChallengeTopic) {
-        const challenge = unpackMessagePack(payload);
-
-        if (!Array.isArray(challenge) || challenge.length !== 2) {
-          throw new Error("Malformed authentication challenge");
-        }
-
-        const serverNonceValue = challenge[0];
-        const expiresAtValue = challenge[1];
-
-        if (!(serverNonceValue instanceof Uint8Array)) {
-          throw new Error("Authentication ServerNonce must be binary");
-        }
-
-        const serverNonce = Buffer.from(serverNonceValue);
-        const expiresAtUnixMs = requireNonNegativeInteger(
-          expiresAtValue,
-          "Challenge ExpiresAtUnixMs",
-        );
-
-        if (serverNonce.length !== 16) {
-          throw new Error("Authentication ServerNonce must be 16 bytes");
-        }
-
-        if (currentUnixMilliseconds() >= expiresAtUnixMs) {
-          throw new Error("SCADALGERIA authentication challenge expired");
-        }
-
-        const clientNonce = randomBytes(16);
-
-        const authenticationProof = buildAuthenticationProof(
-          serverNonce,
-          clientNonce,
-        );
-
-        sessionKey = deriveSessionKey(
-          serverNonce,
-          clientNonce,
-        );
-
-        const authResponse = packMessagePack([
-          clientNonce,
-          authenticationProof,
-        ]);
-
-        mqttClient.publish(
-          configuration.authResponseTopic,
-          authResponse,
-          {
-            qos: 1,
-            retain: false,
-          },
-          (publishError) => {
-            if (publishError) {
-              console.error(
-                "Authentication response publish failed:",
-                publishError.message,
-              );
-
-              mqttClient.end(true);
-              return;
-            }
-
-            // Successful post-auth command subscription is the concrete
-            // promotion proof used by this bidirectional example.
-            mqttClient.subscribe(
-              configuration.commandsTopic,
-              { qos: 1 },
-              (subscribeError, grants) => {
-                if (
-                  subscribeError
-                  || !grants
-                  || grants.length !== 1
-                  || grants[0].qos !== 1
-                ) {
-                  console.error(
-                    "Post-auth command subscription was not granted at QoS 1",
-                  );
-
-                  mqttClient.end(true);
-                  return;
-                }
-
-                authenticated = true;
-
-                console.log(
-                  "SCADALGERIA session authenticated; telemetry and commands are enabled",
-                );
-              },
-            );
-          },
-        );
-
-        return;
-      }
-
-      if (
-        topic === configuration.commandsTopic
-        && authenticated
-      ) {
-        handleScadalgeriaCommand(
-          payload,
-        );
-      }
-    } catch (error) {
-      const message = error instanceof Error
-        ? error.message
-        : String(error);
-
-      // Never log API tokens or the AES session key.
-      console.error(
-        `SCADALGERIA protocol error: ${message}`,
-      );
-    }
-  },
-);
-
-const telemetryTimer = setInterval(
-  () => {
-    if (!authenticated) {
+mqttClient.on("connect", () => {
+  console.log(`MQTTS connected as ${CLIENT_ID}; subscribing to commands`);
+  mqttClient.subscribe(COMMANDS_TOPIC, { qos: 1 }, (error: Error | null, _granted?: unknown, suback?: { granted: readonly unknown[] }) => {
+    if (!suback) return; // connection dropped before the SUBACK; "close" reconnects
+    // SUBACK return codes: 1 = granted QoS 1, 0x80 = refused (MQTT.js also sets error).
+    if (error || suback.granted.length !== 1 || suback.granted[0] !== 1) {
+      stopDevice("Command subscription refused (does the API key have the 'Read commands' scope?)");
       return;
     }
+    sessionReady = true;
+    backoffMs = MIN_BACKOFF_MS;
+    console.log("Session ready: telemetry and commands enabled");
+  });
+});
 
-    publishDigitalInputTelemetry();
-  },
-  1000,
-);
+mqttClient.on("error", (error: Error & { code?: unknown }) => {
+  // MQTT.js reports a refused CONNACK as an error whose code is the 3.1.1 return code.
+  if (typeof error.code === "number" && PERMANENT_CONNACK.has(error.code)) {
+    console.error(`MQTT CONNECT rejected: ${error.message}`);
+    stopDevice("Check the API-key secret, its scopes and its connection binding");
+    return;
+  }
+  console.error(`MQTT error: ${error.message}`);
+});
 
-process.on(
-  "SIGINT",
-  () => {
-    clearInterval(telemetryTimer);
+mqttClient.on("close", () => {
+  if (sessionReady) console.log("MQTT disconnected");
+  sessionReady = false;
+  scheduleReconnect();
+});
 
-    mqttClient.end(true);
+mqttClient.on("message", (topic, payload) => {
+  if (topic !== COMMANDS_TOPIC) return;
+  try {
+    handleCommand(payload);
+  } catch (error) {
+    // Never let a malformed packet stop the client; never log the payload.
+    console.error(`Command packet dropped: ${error instanceof Error ? error.message : error}`);
+  }
+});
 
+// 20 Hz input sampling; telemetry is still limited by the token bucket.
+let lastSentValue: number = -1;
+let nextHeartbeatMs = 0;
+let pending = false;
+
+const sampleTimer = setInterval(() => {
+  if (!sessionReady) {
+    lastSentValue = -1; // re-send after every new session
+    return;
+  }
+  const value = readDigitalInput();
+  const nowMs = performance.now();
+  if (value !== lastSentValue || nowMs >= nextHeartbeatMs) pending = true;
+  if (pending && takeTelemetryToken()) {
+    publishDigitalInput(value);
+    lastSentValue = value;
+    pending = false;
+    nextHeartbeatMs = nowMs + HEARTBEAT_INTERVAL_MS;
+  }
+}, 50);
+
+function shutdown(): void {
+  if (stopped) process.exit();
+  stopped = true;
+  clearInterval(sampleTimer);
+  clearTimeout(reconnectTimer);
+  mqttClient.end(false, () => {
     digitalInput.close();
     digitalOutput.close();
-
     process.exit(0);
-  },
-);
+  });
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

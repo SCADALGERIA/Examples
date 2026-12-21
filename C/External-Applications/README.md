@@ -1,354 +1,155 @@
 # C · Raspberry Pi 5 Direct Firmware
 
-🎯 **Target:** Raspberry Pi 5 · Linux · C  
+🎯 **Target:** Raspberry Pi 5 · Linux · C17
 📄 **Companion source:** [`main.c`](main.c)
 
-📘 **Start here:** [SCADALGERIA Quick Start](https://github.com/Belalia-Industries/SCADALGERIA-Launch-Site/blob/main/docs/en/quick-start.mdx)
+📘 **Start here:** [SCADALGERIA Quick Start](https://scadalgeria.com) · shared contract in the [repository README](../../README.md)
 
-> ℹ️ **Repository naming note:** `External-Applications` examples are software clients using the SCADALGERIA Direct Firmware MQTT protocol. The client authenticates, publishes telemetry, receives commands, and publishes command results over MQTT 3.1.1.
+Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#what-scadalgeria-does-with-each-message).
+
+> ℹ️ `External-Applications` examples are software clients that speak the SCADALGERIA Direct Firmware protocol exactly like embedded firmware: they connect over MQTTS, publish telemetry, receive commands and publish command results.
 
 ## 🚦 What the snippet demonstrates
 
 ```text
-local digital input di.input1
-        ↓
-encrypted MQTT telemetry
-        ↓
-SCADALGERIA platform
-        ↓
-encrypted do.output1 command
-        ↓
-validate + deduplicate + write local digital output
-        ↓
-encrypted command result
+BCM17 switch ──► di.input1 ──► telemetry (on change + heartbeat) ──► SCADALGERIA
+BCM27 output ◄── do.output1 ◄── command ◄────────────────────────── SCADALGERIA
+                      │
+                      └──► command result ──────────────────────────► SCADALGERIA
 ```
 
-The file is intentionally a protocol/I-O snippet rather than a complete build project. Build manifests, Wi-Fi provisioning UI, service management, OTA, watchdog policy, and production secret provisioning belong in the surrounding application.
+## ▶️ Build and run it
+
+### Prepare SCADALGERIA
+
+| | Step |
+|---|---|
+| <img src="../../docs/icons/connections.svg" width="20" alt="Connections"> | **Project → Connections → Add connection**: create a Direct Firmware connection. |
+| <img src="../../docs/icons/tags.svg" width="20" alt="Tags"> | **Tags**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output) on that connection. |
+| <img src="../../docs/icons/api-keys.svg" width="20" alt="API Keys"> | **Access → API Keys → Create API key**: pick the connection and the scopes **Send telemetry**, **Read commands** and **Acknowledge commands**. Keep the secret safe. |
+| <img src="../../docs/icons/copy-firmware.svg" width="20" alt="Copy firmware configuration"> | **Connections → your connection → Copy firmware configuration → Download JSON**, and put `scadalgeria-firmware.json` where the snippet expects it. |
+
+### Build and run
+
+```bash
+# libgpiod must be the v2 API (check: pkg-config --modversion libgpiod -> 2.x)
+sudo apt install build-essential cmake libssl-dev libcjson-dev libgpiod-dev
+
+# Eclipse Paho MQTT C with TLS (the tested release)
+git clone --depth 1 -b v1.3.17 https://github.com/eclipse-paho/paho.mqtt.c
+cmake -S paho.mqtt.c -B paho.mqtt.c/build -DPAHO_WITH_SSL=TRUE -DPAHO_ENABLE_TESTING=FALSE
+cmake --build paho.mqtt.c/build -j4 && sudo cmake --install paho.mqtt.c/build && sudo ldconfig
+
+gcc -std=c17 -O2 -Wall -Wextra main.c -o scadalgeria-example \
+    -lpaho-mqtt3cs -lcjson -lgpiod -lcrypto
+
+export SCADALGERIA_API_KEY='<full API-key secret>'          # never commit it
+export SCADALGERIA_CONFIG_FILE=scadalgeria-firmware.json     # optional, this is the default
+./scadalgeria-example
+```
+
+1. Save the downloaded file next to the binary as `scadalgeria-firmware.json`.
+2. Export the API-key secret and run the binary. `Ctrl+C` / `SIGTERM` stops it cleanly.
+
+## ✅ Expected output
+
+```text
+MQTTS connected as <ClientId>; subscribing to commands
+Session ready: telemetry and commands enabled
+Telemetry sent: di.input1=0
+Command applied: do.output1=1
+Command rejected: Command expired
+```
+
+- `Telemetry sent` appears when the input changes and at every heartbeat; `di.input1` follows the switch in SCADALGERIA.
+- Writing `do.output1` in SCADALGERIA switches the output, logs `Command applied`, and the command shows as succeeded.
+- A command the device refuses logs `Command rejected: <reason>` and shows as failed in SCADALGERIA with that reason.
+
+## 🩺 Troubleshooting
+
+| What you see | What to check |
+|---|---|
+| `CONNECT rejected` (return code 4 or 5) and the client stops | The API-key secret is complete and not revoked, the key is for this connection, and it has the three scopes. Restart after fixing it. |
+| `Command subscription refused` | The API key needs the **Read commands** scope. |
+| TLS or certificate errors, connection attempts that keep failing | The host clock is synchronized, `scadalgeria-firmware.json` is the unmodified download for this connection, and outbound TCP 8883 to `mqtt.scadalgeria.com` is allowed. |
+| `Reconnecting in …` / `Retrying in …` | Normal after a network drop or while the server is busy: the client retries by itself, waiting up to 60 s. |
+| `Command rejected: Command expired` | The command arrived after its expiry: check the device clock and the connection quality. |
+| `Command rejected: Command requires operator confirmation` | Confirm the command in SCADALGERIA. |
+| `Command rejected: Unsupported command address` | The command targets a tag other than `do.output1`. |
+| `Telemetry sent` but the tag does not change | `di.input1` exists on this connection as Boolean **Input**, and only one client runs per connection. |
+| The client stops at startup with a configuration error | The file is missing, in the wrong place or edited: download it again. |
 
 ## 🧩 Source walkthrough
 
-Every source file deliberately follows the same nine-stage layout so you can move between languages without relearning the integration structure:
+1. **Imports** — Paho MQTT C (`MQTTClient`, SSL build), cJSON, libgpiod v2, OpenSSL for the CSPRNG.
+2. **Copied configuration + secret** — validate the v3 JSON once, copy out only the session fields, free the document; the secret comes from `SCADALGERIA_API_KEY`; one random `scada-<16 hex>` ClientId per process.
+3. **Local digital I/O** — read BCM17, write BCM27.
+4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)`; 64-entry ring + 128-bucket hash index: O(1) lookup, insert and eviction, no heap.
+5. **TLS + MQTT session** — MQTT 3.1.1, CleanSession, keep-alive 60 s, only the copied CA trusted, host name verified, password = secret.
+6. **Packet codec** — a small MessagePack writer into one static 1 KiB buffer and an in-place reader that accepts and skips the Timestamp extension (fixext4 / fixext8 / ext8 length 12) and any other value it does not use.
+7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, token bucket from the copied policy with a single "pending" flag.
+8. **Commands** — decode → dedupe by Id → validate → actuate → cache → result.
+9. **Lifecycle** — connect, SUBACK check, permanent CONNACK 4/5 stop, reconnect backoff 1 → 60 s with jitter, 20 Hz main loop.
 
-1. **Imports** — runtime, MQTT, MessagePack, cryptography, and GPIO dependencies.
-2. **Connection Copy JSON + API-key secret** — parse the non-secret copied configuration, validate it, generate the active-session ClientId, and load the secret separately.
-3. **Local digital I/O** — read `di.input1` and write `do.output1`.
-4. **Durable device state** — replay `Seq` and command-result deduplication state.
-5. **Authentication cryptography + session state** — challenge proof, HKDF session key, and reconnect invalidation.
-6. **MessagePack DTOs + AES-GCM envelope** — byte-for-byte SCADALGERIA wire helpers.
-7. **MQTT helpers + authentication + telemetry** — challenge promotion and encrypted input publication.
-8. **Command validation + local actuation + result** — decrypt, validate, deduplicate, actuate, and publish the cached result.
-9. **MQTT lifecycle + reconnect** — MQTT 3.1.1 setup, reconnect behavior, re-authentication, and main loop.
+### Trust anchor file
 
-The examples are intentionally **readable rather than code-golfed**. Small helpers and explanatory comments are retained where they make a protocol invariant, safety rule, or recovery rule easier to audit.
+Paho MQTT C only accepts the CA as a **file path** (`MQTTClient_SSLOptions.trustStore`). The snippet therefore writes the copied `caCertificatePem` once at startup to a private temporary file (`$TMPDIR/scadalgeria-ca-XXXXXX`, created by `mkstemp` with mode `0600`) and deletes it at exit (normal exit, `SIGINT`, `SIGTERM`, or a configuration error). A `SIGKILL` or power loss can leave that file behind; it holds only the public CA certificate, never the secret. Because a trust store is given, Paho does not load the system CA store, so only the copied CA is trusted.
 
-## 🧭 SCADALGERIA Direct Firmware wire contract
+### Allocation profile
 
-| Item | Required value |
-|---|---|
-| Broker | `mqtt.broker.host` from the copied JSON |
-| Port / transport | `mqtt.broker.port` + `mqtt.broker.transport` from the copied JSON |
-| MQTT | **3.1.1** only |
-| Session | `CleanSession=true` |
-| QoS | `1` for auth, telemetry, commands, results |
-| MQTT password | Empty — **never put the API-key token here** |
-| Authentication | HMAC-SHA256 challenge/response |
-| Session key | HKDF-SHA256, info `SCADA-ENC-v1`, 32 bytes |
-| Payload encryption | AES-256-GCM, random 12-byte nonce, 16-byte tag |
-| AAD | `UInt64BE(Seq) || UInt64BE(TsUnixMs)` |
-| Serialization | MessagePack positional arrays matching numeric `[Key(n)]` DTOs |
-
-The Direct Firmware MQTT endpoint is plain TCP. AES-GCM protects the application payload, **not** MQTT metadata. For production deployments, restrict TCP 1883 to approved client networks or place the MQTT path inside an approved private tunnel/VPN. Do not assume `8883`/MQTTS is currently available.
-
-### Public provisioning workflow: Copy JSON + separate API key
-
-Start with the **[SCADALGERIA Quick Start](https://github.com/Belalia-Industries/SCADALGERIA-Launch-Site/blob/main/docs/en/quick-start.mdx)**, then provision this example as follows:
-
-1. Create the Direct Firmware Connection and define the two tags used by this example: `di.input1` as a Boolean **Input** and `do.output1` as a Boolean **Output**.
-2. Create one source-bound API key for that Connection. The full bidirectional example needs these scopes:
-
-```json
-{
-  "scopes": [
-    "connections:read",
-    "ingest:write",
-    "commands:read",
-    "commands:ack"
-  ]
-}
-```
-
-3. In the Connection actions, choose **Copy firmware configuration → Copy JSON**.
-4. Save that non-secret JSON unchanged as `scadalgeria-connection.json` (or the target-specific path documented below).
-5. Supply the **full API-key secret separately**. Never add it to the copied JSON, source control, logs, MQTT password, or screenshots. The secret must belong to the API key identified by the copied `identity.keyId`; a secret from another key will not authenticate this manifest.
-
-The copied document is the configuration authority. The examples read these fields directly rather than asking you to manually copy broker/topic/identity constants into source code:
-
-> 🔒 **Configuration privacy:** The copied JSON intentionally contains no API-key secret, but it can contain environment-specific identifiers, tag names, and connection metadata. Do not publish a real production copy. The JSON shown in this repository uses placeholders only.
-
-```json
-{
-  "schema": "scadalgeria.direct-firmware.connection",
-  "schemaVersion": 1,
-  "connection": {
-    "sourceId": "...",
-    "enabled": true
-  },
-  "identity": {
-    "keyId": "..."
-  },
-  "mqtt": {
-    "protocol": "3.1.1",
-    "cleanSession": true,
-    "broker": {
-      "host": "...",
-      "port": 1883,
-      "transport": "tcp"
-    },
-    "clientIdRequirement": "unique-per-active-session",
-    "username": "...",
-    "topics": {
-      "authenticationChallenge": ".../{clientId}/auth/challenge",
-      "authenticationResponse": ".../{clientId}/auth/response",
-      "telemetry": ".../tags",
-      "commands": ".../commands",
-      "commandResults": ".../commands/result"
-    },
-    "qos": {
-      "telemetry": 1,
-      "commands": 1,
-      "commandResults": 1
-    }
-  },
-  "authentication": { "scheme": "HMAC-SHA256" },
-  "encryption": {
-    "scheme": "AES-256-GCM",
-    "sessionKeyDerivation": {
-      "algorithm": "HKDF-SHA256",
-      "info": "SCADA-ENC-v1"
-    }
-  },
-  "tags": [
-    { "address": "di.input1", "dataType": "Boolean", "direction": "Input" },
-    { "address": "do.output1", "dataType": "Boolean", "direction": "Output" }
-  ],
-  "secrets": {
-    "apiKeySecretIncluded": false
-  }
-}
-```
-
-> 🔐 **Configuration is not the credential.** The copied JSON contains the key **ID**, username, topics, protocol/policy metadata, and tags, but not the API-key **secret**. The secret is the HMAC/HKDF root key and remains a separate provisioning input.
-
-### Client ID and authentication topics
-
-The copied configuration intentionally contains authentication topic **templates** with `{clientId}` and declares `clientIdRequirement: "unique-per-active-session"`.
-
-Each example therefore:
-
-```text
-1. generates one cryptographically random ClientId for the running client instance;
-2. replaces exactly one {clientId} placeholder in authenticationChallenge;
-3. replaces exactly one {clientId} placeholder in authenticationResponse;
-4. uses telemetry, commands, and commandResults exactly as copied;
-5. never reconstructs tenant/project/source topic paths itself.
-```
-
-A reconnect by the same running client may reuse its generated ClientId; two simultaneously active clients must not share a ClientId.
-
-### Configuration inputs used by this host example
-
-| Input | Purpose | Secret? |
-|---|---|---:|
-| `scadalgeria-connection.json` | Exact Connection Copy JSON | No |
-| `SCADALGERIA_CONFIG_FILE` | Optional path override for the JSON file | No |
-| `SCADALGERIA_API_KEY` | Full source-bound API-key secret | **Yes** |
-| `SCADALGERIA_GPIO_CHIP` | Optional Linux GPIO-chip override where applicable | No |
-
-The code deliberately has no environment variables for broker host, key ID, MQTT username, ClientId, or topics; those values come from the copied JSON.
-
-## 🔐 Authentication and encryption, byte-for-byte
-
-Challenge payload:
-
-```text
-[ ServerNonce:bin16, ExpiresAtUnixMs:int64 ]
-```
-
-Proof:
-
-```text
-ClientNonce = CSPRNG(16)
-Auth = HMAC-SHA256(
-    key     = UTF8(fullApiKeyToken),
-    message = ServerNonce || ClientNonce || UTF8(ClientId)
-)
-```
-
-Response payload:
-
-```text
-[ ClientNonce:bin16, Auth:bin32 ]
-```
-
-Session key:
-
-```text
-HKDF-SHA256(
-    IKM    = UTF8(fullApiKeyToken),
-    salt   = ServerNonce || ClientNonce,
-    info   = UTF8("SCADA-ENC-v1"),
-    length = 32
-)
-```
-
-Encrypted envelope:
-
-```text
-[ KeyId, Nonce:bin12, Ciphertext:bin, GcmTag:bin16, Seq:uint64, TsUnixMs:uint64 ]
-```
-
-Use a **fresh cryptographically random 12-byte GCM nonce** for every envelope. Never reuse a `(session key, nonce)` pair. `Seq` is a different control: it is the monotonically increasing device→platform replay sequence and must survive reconnects/reboots/power loss.
-
-## 📡 Payloads used by this example
-
-Digital input telemetry is sent as numeric `0.0` / `1.0` with Good quality:
-
-```text
-TagFrameBatchDto = [ Frames, TraceId|null, 1 ]
-TagFrameDto      = [ "di.input1", ValNum, null, 0, 192 ]
-```
-
-`TsUnixMs=0` inside the tag frame asks the platform to stamp capture time for Direct Firmware. The **outer envelope timestamp must still be current UTC milliseconds**.
-
-The output command is expected on `do.output1`:
-
-```text
-CommandDto = [
-  Id, TagAddress, Value, Timestamp, ExpiryEpochSeconds,
-  LeasedUntil|null, TraceId|null,
-  RequiresConfirmation, Confirmed, 2
-]
-```
-
-The snippet rejects expired/unconfirmed/unsupported commands, writes only `0` or `1`, and sends:
-
-```text
-CommandResultDto = [ CommandId, Success, ErrorMessage|null, Data|null, 1 ]
-```
-
-The same command `Id` can be delivered more than once. This example caches a final result so ordinary redelivery is answered without repeating the handler. The demonstrated output is an **idempotent set-state operation** (`0`/`1`). For a non-idempotent physical action, a result cache alone cannot guarantee exactly-once behavior across a power loss between actuation and persistence; use a durable command journal/state machine and reconcile an incomplete operation before accepting redelivery.
-
-## ⚠️ Warnings: Platform rejection / abuse rules to design around
-
-| Bad client behavior | Expected consequence |
-|---|---|
-| MQTT 5, `CleanSession=false`, malformed canonical identity | CONNECT rejection |
-| Subscribing to command/wildcard topics before auth | subscription rejection / disconnect |
-| Invalid, expired, revoked, wrong-source key | authorization failure |
-| Wrong HMAC proof / malformed auth response / expired challenge | auth failure / disconnect |
-| Wrong tenant/project/source topic | source-identity ACL violation |
-| Wrong envelope `KeyId`, bad GCM tag, malformed envelope | crypto rejection; repeated abuse can disconnect |
-| Reset/replayed `Seq` or stale outer timestamp | replay/stale drop |
-| Unknown tag, duplicate address, invalid quality/type/range, reserved `$sys.*` | atomic telemetry batch rejection |
-| Sustained rate/burst excess | rate-limit drops, then abuse disconnect/cooldown |
-| Tight reconnect loop | avoid; use exponential backoff + jitter |
-
-A local MQTT `publish()`/PUBACK only proves MQTT transport progress. It does **not** prove the platform accepted the telemetry semantically. Use platform readback/observability when validating an integration.
-
+The snippet's own hot path (sequence, token bucket, encode, decode, dedupe, input read) does no heap allocation: buffers and the result cache are static, topics and the server URI are resolved once. Paho MQTT C itself still allocates per message (the received `MQTTClient_message`, and a payload copy for QoS 1 publishes); that is library-internal and bounded by the single in-flight packet the snippet keeps.
 
 ## 📦 Runtime and package versions
 
-| Component | Version | Official documentation |
+| Component | Version | Documentation |
 |---|---:|---|
-| C language | C17/C23-capable toolchain | [ISO C overview](https://www.iso.org/standard/82075.html) |
-| GCC | **16.2** | [GCC 16 release series](https://gcc.gnu.org/gcc-16/) |
-| Eclipse Paho MQTT C | **1.3.16** | [GitHub release](https://github.com/eclipse-paho/paho.mqtt.c/releases/tag/v1.3.16) · [API](https://eclipse-paho.github.io/paho.mqtt.c/MQTTClient/html/) |
-| msgpack-c C | **7.0.2** | [releases](https://github.com/msgpack/msgpack-c/releases/tag/c-7.0.2) |
-| OpenSSL | **4.1.0** | [downloads](https://openssl-library.org/source/) · [API](https://docs.openssl.org/4.1/) |
-| libgpiod | **2.3.1** | [kernel.org](https://www.kernel.org/pub/software/libs/libgpiod/) · [docs](https://libgpiod.readthedocs.io/) |
+| C compiler | C17 (tested with **GCC 13.3**) | [GCC](https://gcc.gnu.org/) |
+| Eclipse Paho MQTT C | **1.3.17** | [release](https://github.com/eclipse-paho/paho.mqtt.c/releases/tag/v1.3.17) · [API](https://eclipse-paho.github.io/paho.mqtt.c/MQTTClient/html/) |
 | cJSON | **1.7.19** | [release](https://github.com/DaveGamble/cJSON/releases/tag/v1.7.19) |
+| libgpiod | **2.x** (tested with **2.3.2**) | [kernel.org](https://www.kernel.org/pub/software/libs/libgpiod/) · [docs](https://libgpiod.readthedocs.io/) |
+| OpenSSL | **3.0+** required (tested with 3.0.13; current upstream 4.1.1) | [openssl-library.org](https://openssl-library.org/source/) |
 
-Install/build the current upstream versions appropriate for your Linux distribution. Distribution repositories can intentionally ship an older supported OpenSSL/libgpiod; in that case use the distro security-supported package rather than replacing system libraries only to match this snippet.
+Use Paho MQTT C **1.3.17** or newer: it fixes a double free of a QoS 1 payload after a socket error. OpenSSL 3+ is required: Paho does not set a minimum TLS version itself, and OpenSSL 3 refuses TLS 1.0/1.1 at its default security level, so the connection is TLS 1.2+. The snippet refuses to start on an older OpenSSL. No MessagePack library is needed: a small writer/reader in the file handles the fixed packet shapes without heap allocation on the hot path.
 
-## 🧩 Package APIs used by the snippet
-
-The following signatures are the concrete API shapes used by this example (or the small adapter contract the snippet defines when a package does not provide a SCADALGERIA-specific helper).
+## 🧩 Package APIs used
 
 ```c
-cJSON *cJSON_Parse(const char *value)
-cJSON *cJSON_GetObjectItemCaseSensitive(const cJSON *object, const char *name)
-MQTTClient_create(MQTTClient *handle, const char *serverURI, const char *clientId, int persistence_type, void *persistence_context)
-MQTTClient_connect(MQTTClient handle, MQTTClient_connectOptions *options)
-MQTTClient_subscribeMany(MQTTClient handle, int count, char *const *topics, int *qos) -> int
-// For MQTT 3.1.1 the function writes each SUBACK granted QoS back into qos[]; this example requires qos[0] == 1.
-MQTTClient_publish(MQTTClient handle, const char *topic, int payloadlen, const void *payload, int qos, int retained, MQTTClient_deliveryToken *token)
-MQTTClient_waitForCompletion(MQTTClient handle, MQTTClient_deliveryToken token, unsigned long timeout)
+cJSON *cJSON_Parse(const char *value);
+cJSON *cJSON_GetObjectItemCaseSensitive(const cJSON *object, const char *name);
+void   cJSON_Delete(cJSON *item);
 
-msgpack_sbuffer_init(msgpack_sbuffer *buffer)
-msgpack_packer_init(msgpack_packer *pk, void *data, msgpack_packer_write callback)
-msgpack_pack_array(msgpack_packer *pk, size_t n)
-msgpack_unpack_next(msgpack_unpacked *result, const char *data, size_t len, size_t *off)
+int MQTTClient_create(MQTTClient *handle, const char *serverURI, const char *clientId,
+                      int persistence_type, void *persistence_context);   /* "ssl://host:port", MQTTCLIENT_PERSISTENCE_NONE */
+MQTTClient_SSLOptions  { trustStore, enableServerCertAuth = 1, verify = 1, sslVersion, ssl_error_cb }
+MQTTClient_connectOptions { MQTTVersion = MQTTVERSION_3_1_1, cleansession = 1, keepAliveInterval = 60,
+                            username, password, ssl }
+int MQTTClient_connect(MQTTClient handle, MQTTClient_connectOptions *options);   /* > 0 = CONNACK return code */
+int MQTTClient_subscribeMany(MQTTClient handle, int count, char *const *topic, int *qos); /* qos[] <- granted QoS */
+int MQTTClient_publish(MQTTClient handle, const char *topicName, int payloadlen, const void *payload,
+                       int qos, int retained, MQTTClient_deliveryToken *dt);
+int MQTTClient_waitForCompletion(MQTTClient handle, MQTTClient_deliveryToken dt, unsigned long timeout);
+int MQTTClient_receive(MQTTClient handle, char **topicName, int *topicLen,
+                       MQTTClient_message **message, unsigned long timeout);
 
-EVP_MAC *EVP_MAC_fetch(OSSL_LIB_CTX *ctx, const char *algorithm, const char *properties);
-EVP_MAC_CTX *EVP_MAC_CTX_new(EVP_MAC *mac);
-int EVP_MAC_init(EVP_MAC_CTX *ctx, const unsigned char *key, size_t keylen, const OSSL_PARAM params[]);
-int EVP_MAC_update(EVP_MAC_CTX *ctx, const unsigned char *data, size_t datalen);
-int EVP_MAC_final(EVP_MAC_CTX *ctx, unsigned char *out, size_t *outl, size_t outsize);
-EVP_KDF *EVP_KDF_fetch(OSSL_LIB_CTX *libctx, const char *algorithm, const char *properties);
-EVP_KDF_CTX *EVP_KDF_CTX_new(EVP_KDF *kdf);
-int EVP_KDF_derive(EVP_KDF_CTX *ctx, unsigned char *key, size_t keylen, const OSSL_PARAM params[]);
-EVP_CIPHER_CTX *EVP_CIPHER_CTX_new(void);
-int EVP_EncryptInit_ex2(EVP_CIPHER_CTX *ctx, const EVP_CIPHER *type, const unsigned char *key, const unsigned char *iv, const OSSL_PARAM params[]);
-int EVP_EncryptUpdate(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl, const unsigned char *in, int inl);
-int EVP_EncryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl);
-RAND_bytes(unsigned char *buf, int num)
+int RAND_bytes(unsigned char *buf, int num);
+unsigned long OpenSSL_version_num(void);
 
-gpiod_chip_open(const char *path) -> struct gpiod_chip *
-struct gpiod_line_request *gpiod_chip_request_lines(
-    struct gpiod_chip *chip,
-    const struct gpiod_request_config *req_cfg,
-    const struct gpiod_line_config *line_cfg);
-gpiod_line_request_get_value(request, offset) -> enum gpiod_line_value
-gpiod_line_request_set_value(request, offset, value) -> int
+struct gpiod_chip *gpiod_chip_open(const char *path);
+struct gpiod_line_request *gpiod_chip_request_lines(struct gpiod_chip *chip,
+        struct gpiod_request_config *req_cfg, struct gpiod_line_config *line_cfg);
+enum gpiod_line_value gpiod_line_request_get_value(struct gpiod_line_request *request, unsigned int offset);
+int gpiod_line_request_set_value(struct gpiod_line_request *request, unsigned int offset, enum gpiod_line_value value);
 ```
 
 ## 🔌 Digital I/O target
 
-Raspberry Pi 5 / Raspberry Pi OS 64-bit. The snippet uses BCM GPIO **17** as an active-low switch input (`PULL_UP`, switch to GND) and BCM GPIO **27** as the output. `di.input1=1` means the switch is asserted/closed. `SCADA_GPIO_CHIP` defaults to `/dev/gpiochip0`; on Pi 5 verify the correct character device with `gpioinfo` and override it when the kernel exposes the GPIO controller elsewhere. Connect only a current-limited LED or correctly isolated logic input to the output GPIO.
-
-
-
-## ✅ Recommended device flow
-
-```text
-1. Load Connection Copy JSON + separately protected API key
-2. Restore durable outgoing Seq and command-result cache
-3. Connect MQTT 3.1.1 with CleanSession=true
-4. Subscribe ONLY to authChallenge at QoS 1
-5. Validate challenge expiry
-6. Create ClientNonce + HMAC proof; derive session key
-7. Publish authResponse at QoS 1
-8. Subscribe to exact commands topic at QoS 1
-9. Read di.input1 and publish encrypted telemetry
-10. On command: validate schema/address/expiry/confirmation
-11. Return cached result if command ID was already executed
-12. Otherwise write do.output1 once, durably remember result, publish result
-13. On reconnect: discard session key, repeat auth; DO NOT reset Seq
-```
-
+Raspberry Pi 5 / Raspberry Pi OS 64-bit. BCM **17** is an active-low switch input (`PULL_UP`, switch to GND); BCM **27** is the output. `di.input1=1` means the switch is asserted/closed. `SCADALGERIA_GPIO_CHIP` defaults to `/dev/gpiochip0`; verify the correct character device with `gpioinfo` and override it when the kernel exposes the GPIO controller elsewhere. Never connect industrial loads directly to Raspberry Pi GPIO: connect only a current-limited LED or an isolated logic input to the output.
 
 ## 🛡️ Production remarks
 
-- ⚠️ The single-file source uses `abort()` for some fatal setup/protocol assertions so the wire path stays readable. In production, **do not reboot-loop on malformed remote input**: keep outputs fail-safe, record a bounded diagnostic, close/re-authenticate as appropriate, and apply exponential backoff.
-- Store the root API token in the strongest secret storage available on the target; never log it, put it in MQTT topics, telemetry, URLs, crash dumps, or the MQTT password.
-- Persist `Seq` **before** using it for a new logical device→platform message. Skipping a number after a crash is safe; reusing a number is not.
-- On **every MQTT reconnect**, clear the authenticated flag and old session key, repeat challenge authentication, and derive a new session key; never reuse ciphertext or a previous session key across sessions.
-- Port `1883` is plain TCP in the Direct Firmware endpoint. Payloads are application-encrypted, but MQTT metadata is visible; production deployments should restrict device egress/source IPs or use an approved private tunnel or use an approved private tunnel/VPN when transport-level protection is required.
-- Keep UTC synchronized. Authentication challenge expiry and the encrypted envelope replay window are time-sensitive.
-- Enforce `telemetryPolicy` from the copied connection configuration: batch size, rate, burst, payload size, and clock-skew limits must be treated as authoritative.
-- Bound offline telemetry queues. Do not reconnect and dump an unlimited backlog at the broker.
-- Use exact topics from the copied connection configuration; do not subscribe to `#` or cross-source topics.
-- Back off reconnect/auth failures exponentially with jitter. Repeated invalid proofs, crypto failures, ACL violations, and rate abuse are observable security signals.
-- If an API key has an IP allowlist, NAT/VPN/cellular egress changes can correctly cause authorization failure.
-
-
+- Keep the secret in the strongest store the host offers (systemd credentials, a root-only file); never in git, logs or the JSON.
+- Keep the clock synchronized (NTP): TLS validation, sequence numbers and command expiry depend on it.
+- The command-result cache is in RAM. That is safe for this idempotent set-state output; a non-idempotent actuator needs a durable command journal.
+- Run one client per connection: when a second client connects with the same API key, it takes over and the first one is disconnected.
+- A successful PUBACK proves MQTT delivery only. Check the tag value in SCADALGERIA to confirm the platform accepted the data.
+- The snippet exits on a GPIO input read failure and on configuration errors (exit code 2), and after CONNACK 4/5 or a refused command subscription (exit code 1). Let the service manager restart it with a delay, not in a tight loop.

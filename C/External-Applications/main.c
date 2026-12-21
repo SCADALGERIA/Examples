@@ -1,234 +1,273 @@
 /*
  * SCADALGERIA Direct Firmware example — Raspberry Pi 5 / C
  *
- * Complete Direct Firmware flow:
+ * This single file demonstrates the complete device-side lifecycle of the
+ * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
+ * packet v2):
  *
- *     BCM17 -> "di.input1" telemetry -> SCADALGERIA
- *     BCM27 <- "do.output1" command  <- SCADALGERIA
+ *     1. Load the copied firmware configuration (schema v3) and the separately
+ *        supplied API-key secret.
+ *     2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
+ *        copied CA and the copied host name.
+ *     3. Authenticate with the CONNECT password (the API-key secret).
+ *     4. Subscribe to the exact commands topic at QoS 1.
+ *     5. Publish the digital input on change and as a heartbeat, within the
+ *        copied telemetry policy.
+ *     6. Receive a digital-output command, deduplicate and validate it, apply
+ *        it, and publish the command result.
+ *     7. Reconnect with exponential backoff and jitter.
  *
- * This file is intentionally a readable integration snippet. It uses ordinary
- * Paho MQTT C, msgpack-c, OpenSSL and libgpiod APIs and defines the small
- * SCADALGERIA-specific helpers explicitly.
+ * Hardware used by the snippet:
+ *
+ *     BCM17 -> active-low digital input -> SCADALGERIA tag "di.input1"
+ *     BCM27 -> digital output          <- SCADALGERIA tag "do.output1"
+ *
+ * This is a protocol + GPIO reference, not a complete deployment. The
+ * surrounding application owns service management, watchdogs, network
+ * provisioning, OTA, secret provisioning, and production diagnostics.
  */
 
 
 /* ========================================================================== */
-/* STEP 1 OF 9 — IMPORTS AND TARGET NOTES */
+/* STEP 1 OF 9 — IMPORTS AND TARGET NOTES                                     */
+/*                                                                            */
+/*   Paho MQTT C (MQTTClient, SSL build "paho-mqtt3cs") -> MQTT 3.1.1 + TLS   */
+/*   cJSON                                               -> copied JSON       */
+/*   libgpiod v2                                         -> Pi 5 GPIO         */
+/*   OpenSSL                                             -> CSPRNG + TLS      */
+/*                                                                            */
+/* MessagePack is written and read by a small codec in STEP 6: the packets    */
+/* have fixed shapes, so the hot path needs no heap allocation at all.        */
+/*                                                                            */
+/* Build (Raspberry Pi OS 64-bit, libraries installed):                       */
+/*   gcc -std=c17 -O2 -Wall -Wextra main.c -o scadalgeria-example \           */
+/*       -lpaho-mqtt3cs -lcjson -lgpiod -lcrypto                              */
 /* ========================================================================== */
 
-#include <MQTTClient.h>
-#include <gpiod.h>
-#include <msgpack.h>
-#include <cjson/cJSON.h>
+#define _POSIX_C_SOURCE 200809L   /* clock_gettime, mkstemp, fchmod, strdup */
 
-#include <openssl/core_names.h>
-#include <openssl/evp.h>
-#include <openssl/kdf.h>
-#include <openssl/params.h>
+#include <MQTTClient.h>
+#include <cjson/cJSON.h>
+#include <gpiod.h>
+
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 
 /* ========================================================================== */
-/* ========================================================================== */
-/* STEP 2 OF 9 — CONNECTION COPY JSON + API KEY SECRET */
+/* STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET            */
 /*                                                                            */
-/* Save Connection → Copy firmware configuration → Copy JSON as              */
-/* `scadalgeria-connection.json`. Supply SCADALGERIA_API_KEY separately.      */
+/*   Connections → your connection → Copy firmware configuration →            */
+/*   Download JSON saves the non-secret "scadalgeria-firmware.json":          */
+/*                                                                            */
+/*       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username        */
+/*       mqtt.topics.telemetry / commands / commandResults                    */
+/*       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /          */
+/*                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds  */
+/*       tags[] = { address, dataType, direction [, sourceAddress] }          */
+/*                                                                            */
+/* The JSON is parsed and validated once; only the fields needed for the      */
+/* session are copied out and the parsed document is freed. The API-key       */
+/* secret is never in that file: it is the MQTT CONNECT password and comes    */
+/* from the SCADALGERIA_API_KEY environment variable.                         */
 /* ========================================================================== */
+
+#define CONFIG_SCHEMA         "scadalgeria.direct-firmware.provisioning"
+#define CONFIG_SCHEMA_VERSION 3
+#define MAX_CONFIG_BYTES      (1024 * 1024)
+
+#define INPUT_TAG_ADDRESS  "di.input1"
+#define OUTPUT_TAG_ADDRESS "do.output1"
 
 typedef struct
 {
-    const char *host;
+    char *host;
     int port;
-    const char *client_id;
-    const char *mqtt_username;
-    const char *api_key_id;
-    const char *api_key_token;
-    const char *auth_challenge_topic;
-    const char *auth_response_topic;
-    const char *telemetry_topic;
-    const char *commands_topic;
-    const char *command_result_topic;
-    const char *gpio_chip;
+    char *ca_pem;                  /* written to the private CA file, then freed */
+    char *username;
+    char *telemetry_topic;
+    char *commands_topic;
+    char *results_topic;
+    double batches_per_second;
+    double burst_capacity;
+    uint64_t heartbeat_interval_ms; /* heartbeatTimeoutSeconds / 2 */
 } scada_configuration_t;
 
-static cJSON *connection_manifest = NULL;
 static scada_configuration_t configuration;
-static char generated_client_id[32];
-static char auth_challenge_topic[512];
-static char auth_response_topic[512];
+static const char *api_key_secret;
+static char client_id[23];          /* "scada-" + 16 hex chars + NUL */
 
-static const char *required_secret(const char *name)
+static void fail_configuration(const char *message)
 {
-    const char *value = getenv(name);
-    if (value == NULL || value[0] == '\0') {
-        fprintf(stderr, "Missing required secret: %s\n", name);
-        exit(2);
-    }
-    return value;
-}
-
-static const char *environment_value_or(const char *name, const char *fallback)
-{
-    const char *value = getenv(name);
-    return value != NULL && value[0] != '\0' ? value : fallback;
+    fprintf(stderr, "Configuration error: %s\n", message);
+    exit(2);
 }
 
 static char *read_text_file(const char *path)
 {
     FILE *file = fopen(path, "rb");
     if (file == NULL) return NULL;
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    rewind(file);
-    if (size <= 0) { fclose(file); return NULL; }
-    char *text = calloc((size_t)size + 1, 1);
-    if (text == NULL) { fclose(file); return NULL; }
-    if (fread(text, 1, (size_t)size, file) != (size_t)size) { free(text); fclose(file); return NULL; }
+
+    char *text = malloc(MAX_CONFIG_BYTES + 1);
+    size_t length = text != NULL ? fread(text, 1, MAX_CONFIG_BYTES + 1, file) : 0;
     fclose(file);
+
+    if (text == NULL || length == 0 || length > MAX_CONFIG_BYTES) { free(text); return NULL; }
+    text[length] = '\0';
     return text;
 }
 
-static cJSON *required_object(cJSON *parent, const char *name)
+static char *require_text(const cJSON *object, const char *key)
 {
-    cJSON *value = cJSON_GetObjectItemCaseSensitive(parent, name);
-    if (!cJSON_IsObject(value)) { fprintf(stderr, "Invalid copied configuration object: %s\n", name); exit(2); }
-    return value;
-}
-
-static const char *required_string(cJSON *parent, const char *name)
-{
-    cJSON *value = cJSON_GetObjectItemCaseSensitive(parent, name);
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
     if (!cJSON_IsString(value) || value->valuestring == NULL || value->valuestring[0] == '\0') {
-        fprintf(stderr, "Invalid copied configuration string: %s\n", name); exit(2);
+        char message[160];
+        snprintf(message, sizeof message, "Copied configuration field '%s' is missing or empty", key);
+        fail_configuration(message);
     }
-    return value->valuestring;
+    char *copy = strdup(value->valuestring);
+    if (copy == NULL) fail_configuration("Out of memory");
+    return copy;
 }
 
-static int required_int(cJSON *parent, const char *name)
+static int require_positive_int(const cJSON *object, const char *key)
 {
-    cJSON *value = cJSON_GetObjectItemCaseSensitive(parent, name);
-    if (!cJSON_IsNumber(value)) { fprintf(stderr, "Invalid copied configuration number: %s\n", name); exit(2); }
-    return value->valueint;
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!cJSON_IsNumber(value) || value->valuedouble <= 0 || value->valuedouble > INT_MAX
+        || value->valuedouble != (double)(int)value->valuedouble) {
+        char message[160];
+        snprintf(message, sizeof message, "Copied configuration field '%s' must be a positive integer", key);
+        fail_configuration(message);
+    }
+    return (int)value->valuedouble;
 }
 
-static void require_boolean_tag(cJSON *manifest, const char *address, const char *direction)
+static bool text_equals(const cJSON *object, const char *key, const char *expected)
 {
-    cJSON *tags = cJSON_GetObjectItemCaseSensitive(manifest, "tags");
-    if (!cJSON_IsArray(tags)) { fprintf(stderr, "Copied configuration has no tags array\n"); exit(2); }
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
+    return cJSON_IsString(value) && strcmp(value->valuestring, expected) == 0;
+}
+
+static void require_tag(const cJSON *tags, const char *address, const char *direction)
+{
+    const cJSON *match = NULL;
     int matches = 0;
-    cJSON *tag = NULL;
+    const cJSON *tag = NULL;
     cJSON_ArrayForEach(tag, tags) {
-        if (strcmp(required_string(tag, "address"), address) == 0) {
-            ++matches;
-            if (strcmp(required_string(tag, "dataType"), "Boolean") != 0 || strcmp(required_string(tag, "direction"), direction) != 0) {
-                fprintf(stderr, "Tag %s must be Boolean/%s\n", address, direction); exit(2);
-            }
-        }
+        if (cJSON_IsObject(tag) && text_equals(tag, "address", address)) { match = tag; ++matches; }
     }
-    if (matches != 1) { fprintf(stderr, "Copied configuration must contain exactly one tag %s\n", address); exit(2); }
+    if (matches != 1 || !text_equals(match, "dataType", "Boolean") || !text_equals(match, "direction", direction)) {
+        char message[160];
+        snprintf(message, sizeof message, "Configuration must contain exactly one Boolean/%s tag '%s'", direction, address);
+        fail_configuration(message);
+    }
 }
 
-static void create_unique_client_id(void)
+static const cJSON *optional_object(const cJSON *parent, const char *key)
 {
-    unsigned char random[8];
-    static const char hex[] = "0123456789abcdef";
-    if (RAND_bytes(random, sizeof(random)) != 1) { fprintf(stderr, "RAND_bytes failed\n"); exit(2); }
-    memcpy(generated_client_id, "scada-", 6);
-    for (size_t i = 0; i < sizeof(random); ++i) {
-        generated_client_id[6 + i * 2] = hex[(random[i] >> 4) & 0x0F];
-        generated_client_id[7 + i * 2] = hex[random[i] & 0x0F];
-    }
-    generated_client_id[22] = '\0';
-}
-
-static void resolve_client_topic(const char *template_value, const char *client_id, char *output, size_t capacity)
-{
-    const char *marker = strstr(template_value, "{clientId}");
-    if (marker == NULL || strstr(marker + 10, "{clientId}") != NULL) { fprintf(stderr, "Invalid authentication topic template\n"); exit(2); }
-    size_t prefix = (size_t)(marker - template_value);
-    int written = snprintf(output, capacity, "%.*s%s%s", (int)prefix, template_value, client_id, marker + 10);
-    if (written < 0 || (size_t)written >= capacity) { fprintf(stderr, "Resolved topic too long\n"); exit(2); }
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(parent, key);
+    return cJSON_IsObject(value) ? value : NULL;   /* missing -> "field missing" below */
 }
 
 static void load_configuration(void)
 {
-    const char *path = environment_value_or("SCADALGERIA_CONFIG_FILE", "scadalgeria-connection.json");
+    const char *path = getenv("SCADALGERIA_CONFIG_FILE");
+    if (path == NULL || path[0] == '\0') path = "scadalgeria-firmware.json";
+
     char *json_text = read_text_file(path);
-    if (json_text == NULL) { fprintf(stderr, "Unable to read copied connection configuration: %s\n", path); exit(2); }
-    connection_manifest = cJSON_Parse(json_text);
+    if (json_text == NULL) {
+        fprintf(stderr, "Configuration error: unable to read %s\n", path);
+        exit(2);
+    }
+    cJSON *document = cJSON_Parse(json_text);
     free(json_text);
-    if (connection_manifest == NULL) { fprintf(stderr, "Copied connection configuration is not valid JSON\n"); exit(2); }
+    if (!cJSON_IsObject(document)) fail_configuration("The copied configuration is not a JSON object");
 
-    if (strcmp(required_string(connection_manifest, "schema"), "scadalgeria.direct-firmware.connection") != 0 || required_int(connection_manifest, "schemaVersion") != 1) { fprintf(stderr, "Unsupported connection configuration schema\n"); exit(2); }
+    const cJSON *schema_version = cJSON_GetObjectItemCaseSensitive(document, "schemaVersion");
+    if (!text_equals(document, "schema", CONFIG_SCHEMA)
+        || !cJSON_IsNumber(schema_version) || schema_version->valuedouble != CONFIG_SCHEMA_VERSION)
+        fail_configuration("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
 
-    cJSON *connection = required_object(connection_manifest, "connection");
-    cJSON *identity = required_object(connection_manifest, "identity");
-    cJSON *mqtt = required_object(connection_manifest, "mqtt");
-    cJSON *broker = required_object(mqtt, "broker");
-    cJSON *topics = required_object(mqtt, "topics");
-    cJSON *qos = required_object(mqtt, "qos");
-    cJSON *authentication = required_object(connection_manifest, "authentication");
-    cJSON *encryption = required_object(connection_manifest, "encryption");
-    cJSON *kdf = required_object(encryption, "sessionKeyDerivation");
-    cJSON *secrets = required_object(connection_manifest, "secrets");
+    const cJSON *broker = optional_object(document, "mqtt");
+    const cJSON *topics = optional_object(broker, "topics");
+    const cJSON *policy = optional_object(document, "telemetryPolicy");
+    const cJSON *tags = cJSON_GetObjectItemCaseSensitive(document, "tags");
+    if (!cJSON_IsArray(tags)) fail_configuration("Copied configuration field 'tags' must be an array");
 
-    cJSON *enabled = cJSON_GetObjectItemCaseSensitive(connection, "enabled");
-    cJSON *clean_session = cJSON_GetObjectItemCaseSensitive(mqtt, "cleanSession");
-    cJSON *secret_included = cJSON_GetObjectItemCaseSensitive(secrets, "apiKeySecretIncluded");
-    if (!cJSON_IsTrue(enabled)) { fprintf(stderr, "The copied Connection is disabled\n"); exit(2); }
-    if (strcmp(required_string(mqtt, "protocol"), "3.1.1") != 0 || !cJSON_IsTrue(clean_session)) { fprintf(stderr, "MQTT 3.1.1 with cleanSession=true is required\n"); exit(2); }
-    if (strcmp(required_string(broker, "transport"), "tcp") != 0) { fprintf(stderr, "Unsupported copied MQTT transport\n"); exit(2); }
-    if (strcmp(required_string(mqtt, "clientIdRequirement"), "unique-per-active-session") != 0) { fprintf(stderr, "Unsupported clientIdRequirement\n"); exit(2); }
-    if (required_int(qos, "telemetry") != 1 || required_int(qos, "commands") != 1 || required_int(qos, "commandResults") != 1) { fprintf(stderr, "Copied telemetry/command/result QoS must be 1\n"); exit(2); }
-    if (strcmp(required_string(authentication, "scheme"), "HMAC-SHA256") != 0 || strcmp(required_string(encryption, "scheme"), "AES-256-GCM") != 0) { fprintf(stderr, "Unsupported authentication/encryption contract\n"); exit(2); }
-    if (strcmp(required_string(kdf, "algorithm"), "HKDF-SHA256") != 0 || strcmp(required_string(kdf, "info"), "SCADA-ENC-v1") != 0) { fprintf(stderr, "Unsupported session-key derivation contract\n"); exit(2); }
-    if (!cJSON_IsFalse(secret_included)) { fprintf(stderr, "Connection Copy JSON must not contain the API-key secret\n"); exit(2); }
+    int port = require_positive_int(broker, "port");
+    if (port > 65535 || port == 1883) fail_configuration("The copied port is not an MQTTS port");
+    char *ca_pem = require_text(broker, "caCertificatePem");
+    if (strstr(ca_pem, "-----BEGIN CERTIFICATE-----") == NULL) fail_configuration("The copied CA certificate is missing");
 
-    require_boolean_tag(connection_manifest, "di.input1", "Input");
-    require_boolean_tag(connection_manifest, "do.output1", "Output");
-    create_unique_client_id();
+    require_tag(tags, INPUT_TAG_ADDRESS, "Input");
+    require_tag(tags, OUTPUT_TAG_ADDRESS, "Output");
 
-    configuration.host = required_string(broker, "host");
-    configuration.port = required_int(broker, "port");
-    configuration.client_id = generated_client_id;
-    configuration.mqtt_username = required_string(mqtt, "username");
-    configuration.api_key_id = required_string(identity, "keyId");
-    configuration.api_key_token = required_secret("SCADALGERIA_API_KEY");
-    resolve_client_topic(required_string(topics, "authenticationChallenge"), generated_client_id, auth_challenge_topic, sizeof(auth_challenge_topic));
-    resolve_client_topic(required_string(topics, "authenticationResponse"), generated_client_id, auth_response_topic, sizeof(auth_response_topic));
-    configuration.auth_challenge_topic = auth_challenge_topic;
-    configuration.auth_response_topic = auth_response_topic;
-    configuration.telemetry_topic = required_string(topics, "telemetry");
-    configuration.commands_topic = required_string(topics, "commands");
-    configuration.command_result_topic = required_string(topics, "commandResults");
-    configuration.gpio_chip = environment_value_or("SCADALGERIA_GPIO_CHIP", "/dev/gpiochip0");
+    configuration.host = require_text(broker, "host");
+    configuration.port = port;
+    configuration.ca_pem = ca_pem;
+    configuration.username = require_text(broker, "username");
+    configuration.telemetry_topic = require_text(topics, "telemetry");
+    configuration.commands_topic = require_text(topics, "commands");
+    configuration.results_topic = require_text(topics, "commandResults");
+    configuration.batches_per_second = require_positive_int(policy, "sustainedBatchesPerSecond");
+    configuration.burst_capacity = require_positive_int(policy, "burstCapacity");
+    (void)require_positive_int(policy, "maxOrdinaryFramesPerBatch");   /* >= 1: one frame per batch */
+    configuration.heartbeat_interval_ms = (uint64_t)require_positive_int(policy, "heartbeatTimeoutSeconds") * 500u;
+
+    cJSON_Delete(document);   /* nothing else from the document is kept */
 }
 
-#define INPUT_TAG_ADDRESS  "di.input1"
-#define OUTPUT_TAG_ADDRESS "do.output1"
-#define MQTT_QOS 1
+static void load_secret(void)
+{
+    api_key_secret = getenv("SCADALGERIA_API_KEY");
+    if (api_key_secret == NULL || api_key_secret[0] == '\0') {
+        fprintf(stderr, "Missing required secret: SCADALGERIA_API_KEY\n");
+        exit(2);
+    }
+}
 
-typedef struct { uint8_t *data; size_t length; } byte_buffer_t;
-static void free_byte_buffer(byte_buffer_t buffer) { free(buffer.data); }
+/* One cryptographically random ClientId per running process; reused on reconnect. */
+static void create_client_id(void)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned char random_bytes[8];
+    if (RAND_bytes(random_bytes, sizeof random_bytes) != 1) fail_configuration("RAND_bytes failed");
+
+    memcpy(client_id, "scada-", 6);
+    for (size_t i = 0; i < sizeof random_bytes; ++i) {
+        client_id[6 + i * 2] = hex[random_bytes[i] >> 4];
+        client_id[7 + i * 2] = hex[random_bytes[i] & 0x0F];
+    }
+    client_id[22] = '\0';
+}
+
 
 /* ========================================================================== */
-/*
-/* STEP 3 OF 9 — LOCAL DIGITAL I/O */
+/* STEP 3 OF 9 — LOCAL DIGITAL I/O                                            */
 /*                                                                            */
-/* BCM17: active-low switch input with pull-up.                               */
+/* BCM17: input with internal pull-up, switch to GND (active low).            */
 /* BCM27: set-state digital output.                                           */
 /*                                                                            */
-/* Never connect industrial loads directly to Raspberry Pi GPIO.              */
+/* Never connect industrial loads directly to Raspberry Pi GPIO. Drive only   */
+/* a current-limited LED or an isolated logic input. Verify the gpiochip with */
+/* "gpioinfo" on the target image.                                            */
 /* ========================================================================== */
+
+#define INPUT_GPIO  17
+#define OUTPUT_GPIO 27
 
 typedef struct
 {
@@ -240,8 +279,10 @@ static digital_io_t digital_io;
 
 static void initialize_digital_io(void)
 {
-    const unsigned int input_offset = 17;
-    const unsigned int output_offset = 27;
+    const unsigned int input_offset = INPUT_GPIO;
+    const unsigned int output_offset = OUTPUT_GPIO;
+    const char *gpio_chip = getenv("SCADALGERIA_GPIO_CHIP");
+    if (gpio_chip == NULL || gpio_chip[0] == '\0') gpio_chip = "/dev/gpiochip0";
 
     struct gpiod_line_settings *input_settings =
         gpiod_line_settings_new();
@@ -311,7 +352,7 @@ static void initialize_digital_io(void)
     );
 
     digital_io.chip = gpiod_chip_open(
-        configuration.gpio_chip
+        gpio_chip
     );
 
     if (digital_io.chip == NULL)
@@ -338,15 +379,16 @@ static void initialize_digital_io(void)
     }
 }
 
+/* Return 1 when the active-low switch is asserted, otherwise 0. */
 static int read_digital_input(void)
 {
     enum gpiod_line_value raw_value =
         gpiod_line_request_get_value(
             digital_io.request,
-            17
+            INPUT_GPIO
         );
 
-    if (raw_value < 0)
+    if (raw_value == GPIOD_LINE_VALUE_ERROR)
     {
         perror("gpiod_line_request_get_value");
         exit(2);
@@ -357,1660 +399,794 @@ static int read_digital_input(void)
         : 0;
 }
 
-static void write_digital_output(int value)
+static bool write_digital_output(int value)
 {
     enum gpiod_line_value line_value = value == 1
         ? GPIOD_LINE_VALUE_ACTIVE
         : GPIOD_LINE_VALUE_INACTIVE;
 
-    if (
-        gpiod_line_request_set_value(
-            digital_io.request,
-            27,
-            line_value
-        ) < 0
-    )
-    {
-        perror("gpiod_line_request_set_value");
-        exit(2);
-    }
+    return gpiod_line_request_set_value(
+        digital_io.request,
+        OUTPUT_GPIO,
+        line_value
+    ) == 0;
+}
+
+static void release_digital_io(void)
+{
+    if (digital_io.request != NULL) gpiod_line_request_release(digital_io.request);
+    if (digital_io.chip != NULL) gpiod_chip_close(digital_io.chip);
+    digital_io.request = NULL;
+    digital_io.chip = NULL;
 }
 
 
 /* ========================================================================== */
-/* STEP 4 OF 9 — DURABLE DEVICE STATE */
+/* STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded)              */
 /*                                                                            */
-/* Seq survives reconnects/restarts. The incremented value is persisted       */
-/* before it is used. Final command results are cached by CommandDto.Id.       */
+/* Sequence must keep increasing for the life of the device: the platform     */
+/* discards a Sequence it has already seen. With a                            */
+/* UTC-synchronized clock this needs no disk writes:                          */
+/*                                                                            */
+/*     seq = max(lastSeq + 1, currentUnixMs)                                  */
+/*                                                                            */
+/* The command-result cache answers QoS-1 redelivery without actuating twice. */
+/* It is a fixed ring of 64 results (oldest overwritten first) plus a         */
+/* 128-bucket chained hash index: O(1) lookup, insert and eviction, no heap.  */
+/* It lives in RAM: fine for this idempotent set-state output. A              */
+/* non-idempotent actuator needs a durable command journal.                   */
 /* ========================================================================== */
 
-#define MAX_CACHED_RESULTS 64
-#define MAX_COMMAND_ID     128
-#define MAX_RESULT_BYTES   512
+#define MAX_CACHED_RESULTS   64
+#define CACHE_BUCKETS        128          /* power of two, load factor <= 0.5 */
+#define MAX_COMMAND_ID       128
+#define MAX_ERROR_MESSAGE    256
 
 typedef struct
 {
-    char command_id[MAX_COMMAND_ID + 1];
-    uint16_t payload_length;
-    uint8_t payload[MAX_RESULT_BYTES];
-} command_cache_entry_t;
+    bool used;
+    int16_t next_in_bucket;               /* index of the next entry, -1 = end */
+    uint8_t id_length;
+    char command_id[MAX_COMMAND_ID];
+    bool success;
+    int applied_value;
+    uint16_t error_length;
+    char error_message[MAX_ERROR_MESSAGE + 1];
+} command_result_t;
 
-static uint64_t outgoing_sequence = 0;
-static command_cache_entry_t command_cache[MAX_CACHED_RESULTS];
-static size_t command_cache_count = 0;
-
-static void atomic_write_file(
-    const char *path,
-    const void *data,
-    size_t length
-)
-{
-    char temporary_path[256];
-
-    snprintf(
-        temporary_path,
-        sizeof temporary_path,
-        "%s.tmp",
-        path
-    );
-
-    FILE *file = fopen(
-        temporary_path,
-        "wb"
-    );
-
-    if (file == NULL)
-    {
-        perror("fopen state temp");
-        exit(2);
-    }
-
-    if (fwrite(data, 1, length, file) != length)
-    {
-        perror("fwrite state");
-        fclose(file);
-        exit(2);
-    }
-
-    fflush(file);
-    fclose(file);
-
-    if (rename(temporary_path, path) != 0)
-    {
-        perror("rename state");
-        exit(2);
-    }
-}
-
-static void load_device_state(void)
-{
-    FILE *sequence_file = fopen(
-        ".scadalgeria-seq",
-        "rb"
-    );
-
-    if (sequence_file != NULL)
-    {
-        (void)fread(
-            &outgoing_sequence,
-            sizeof outgoing_sequence,
-            1,
-            sequence_file
-        );
-
-        fclose(sequence_file);
-    }
-
-    FILE *results_file = fopen(
-        ".scadalgeria-results",
-        "rb"
-    );
-
-    if (results_file != NULL)
-    {
-        command_cache_count = fread(
-            command_cache,
-            sizeof command_cache[0],
-            MAX_CACHED_RESULTS,
-            results_file
-        );
-
-        fclose(results_file);
-    }
-}
-
-static uint64_t reserve_next_sequence(void)
-{
-    outgoing_sequence++;
-
-    atomic_write_file(
-        ".scadalgeria-seq",
-        &outgoing_sequence,
-        sizeof outgoing_sequence
-    );
-
-    return outgoing_sequence;
-}
-
-static byte_buffer_t get_cached_command_result(
-    const char *command_id
-)
-{
-    for (size_t index = 0; index < command_cache_count; index++)
-    {
-        command_cache_entry_t *entry = &command_cache[index];
-
-        if (strcmp(entry->command_id, command_id) == 0)
-        {
-            byte_buffer_t result = {
-                .data = malloc(entry->payload_length),
-                .length = entry->payload_length,
-            };
-
-            if (result.data == NULL)
-            {
-                exit(2);
-            }
-
-            memcpy(
-                result.data,
-                entry->payload,
-                entry->payload_length
-            );
-
-            return result;
-        }
-    }
-
-    return (byte_buffer_t){0};
-}
-
-static void remember_command_result(
-    const char *command_id,
-    const uint8_t *payload,
-    size_t payload_length
-)
-{
-    if (payload_length > MAX_RESULT_BYTES)
-    {
-        fprintf(stderr, "Command result exceeds example cache size\n");
-        exit(2);
-    }
-
-    if (command_cache_count == MAX_CACHED_RESULTS)
-    {
-        memmove(
-            &command_cache[0],
-            &command_cache[1],
-            sizeof command_cache - sizeof command_cache[0]
-        );
-
-        command_cache_count--;
-    }
-
-    command_cache_entry_t *entry =
-        &command_cache[command_cache_count++];
-
-    memset(entry, 0, sizeof *entry);
-
-    strncpy(
-        entry->command_id,
-        command_id,
-        MAX_COMMAND_ID
-    );
-
-    entry->payload_length = (uint16_t)payload_length;
-
-    memcpy(
-        entry->payload,
-        payload,
-        payload_length
-    );
-
-    atomic_write_file(
-        ".scadalgeria-results",
-        command_cache,
-        command_cache_count * sizeof command_cache[0]
-    );
-}
-
-
-/* ========================================================================== */
-/* STEP 5 OF 9 — AUTHENTICATION CRYPTOGRAPHY AND SESSION STATE */
-/* ========================================================================== */
-
-static uint8_t session_key[32];
-static bool session_key_available = false;
-static bool authenticated = false;
+static uint64_t last_sequence = 0;
+static command_result_t cached_results[MAX_CACHED_RESULTS];
+static int16_t cache_buckets[CACHE_BUCKETS];
+static size_t oldest_cached_result = 0;
 
 static uint64_t current_unix_milliseconds(void)
 {
     struct timespec now;
-
-    if (clock_gettime(CLOCK_REALTIME, &now) != 0)
-    {
-        perror("clock_gettime");
-        exit(2);
-    }
-
-    return ((uint64_t)now.tv_sec * 1000ULL)
-        + ((uint64_t)now.tv_nsec / 1000000ULL);
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 }
 
-static void write_uint64_big_endian(
-    uint8_t output[8],
-    uint64_t value
-)
+static uint64_t monotonic_milliseconds(void)
 {
-    for (int index = 7; index >= 0; index--)
-    {
-        output[index] = (uint8_t)(value & 0xffu);
-        value >>= 8;
-    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 }
 
-static void build_envelope_aad(
-    uint64_t sequence,
-    uint64_t timestamp_ms,
-    uint8_t aad[16]
-)
+static uint64_t next_sequence(void)
 {
-    write_uint64_big_endian(
-        &aad[0],
-        sequence
-    );
-
-    write_uint64_big_endian(
-        &aad[8],
-        timestamp_ms
-    );
+    uint64_t now = current_unix_milliseconds();
+    last_sequence = last_sequence + 1 > now ? last_sequence + 1 : now;
+    return last_sequence;
 }
 
-static byte_buffer_t copy_msgpack_buffer(msgpack_sbuffer *buffer)
+static size_t command_id_bucket(const char *id, size_t length)
 {
-    byte_buffer_t result = {
-        .data = malloc(buffer->size),
-        .length = buffer->size,
-    };
-
-    if (result.data == NULL)
-    {
-        exit(2);
-    }
-
-    memcpy(
-        result.data,
-        buffer->data,
-        buffer->size
-    );
-
-    return result;
+    uint32_t hash = 2166136261u;                       /* FNV-1a */
+    for (size_t i = 0; i < length; ++i) hash = (hash ^ (uint8_t)id[i]) * 16777619u;
+    return hash & (CACHE_BUCKETS - 1);
 }
 
-static void pack_string(
-    msgpack_packer *packer,
-    const char *value
-)
+static void initialize_result_cache(void)
 {
-    size_t length = strlen(value);
-
-    msgpack_pack_str(
-        packer,
-        length
-    );
-
-    msgpack_pack_str_body(
-        packer,
-        value,
-        length
-    );
+    for (size_t i = 0; i < CACHE_BUCKETS; ++i) cache_buckets[i] = -1;
 }
 
-static void pack_binary(
-    msgpack_packer *packer,
-    const uint8_t *value,
-    size_t length
-)
+static command_result_t *find_cached_result(const char *id, size_t length)
 {
-    msgpack_pack_bin(
-        packer,
-        length
-    );
-
-    msgpack_pack_bin_body(
-        packer,
-        value,
-        length
-    );
+    for (int16_t index = cache_buckets[command_id_bucket(id, length)]; index >= 0;
+         index = cached_results[index].next_in_bucket) {
+        command_result_t *entry = &cached_results[index];
+        if (entry->id_length == length && memcmp(entry->command_id, id, length) == 0) return entry;
+    }
+    return NULL;
 }
 
-static bool read_object_string(
-    msgpack_object object,
-    char *destination,
-    size_t capacity
-)
+/* Reserves the oldest slot for a new command Id (evicting what was there). */
+static command_result_t *reserve_cached_result(const char *id, size_t length)
 {
-    if (
-        object.type != MSGPACK_OBJECT_STR
-        || object.via.str.size + 1 > capacity
-    )
-    {
-        return false;
+    int16_t slot = (int16_t)oldest_cached_result;
+    oldest_cached_result = (oldest_cached_result + 1) % MAX_CACHED_RESULTS;
+    command_result_t *entry = &cached_results[slot];
+
+    if (entry->used) {                                 /* unlink the evicted Id */
+        int16_t *link = &cache_buckets[command_id_bucket(entry->command_id, entry->id_length)];
+        while (*link != slot) link = &cached_results[*link].next_in_bucket;
+        *link = entry->next_in_bucket;
     }
 
-    memcpy(
-        destination,
-        object.via.str.ptr,
-        object.via.str.size
-    );
+    memset(entry, 0, sizeof *entry);
+    entry->used = true;
+    entry->id_length = (uint8_t)length;
+    memcpy(entry->command_id, id, length);
 
-    destination[object.via.str.size] = '\0';
-
-    return true;
-}
-
-static bool read_object_binary(
-    msgpack_object object,
-    const uint8_t **data,
-    size_t *length
-)
-{
-    if (object.type != MSGPACK_OBJECT_BIN)
-    {
-        return false;
-    }
-
-    *data = (const uint8_t *)object.via.bin.ptr;
-    *length = object.via.bin.size;
-
-    return true;
-}
-
-static bool read_object_uint64(
-    msgpack_object object,
-    uint64_t *value
-)
-{
-    if (object.type == MSGPACK_OBJECT_POSITIVE_INTEGER)
-    {
-        *value = object.via.u64;
-        return true;
-    }
-
-    return false;
-}
-
-static bool read_object_boolean(
-    msgpack_object object,
-    bool *value
-)
-{
-    if (object.type != MSGPACK_OBJECT_BOOLEAN)
-    {
-        return false;
-    }
-
-    *value = object.via.boolean;
-    return true;
-}
-
-static bool read_output_bit(
-    msgpack_object object,
-    int *value
-)
-{
-    if (object.type == MSGPACK_OBJECT_BOOLEAN)
-    {
-        *value = object.via.boolean ? 1 : 0;
-        return true;
-    }
-
-    if (
-        object.type == MSGPACK_OBJECT_POSITIVE_INTEGER
-        && object.via.u64 <= 1
-    )
-    {
-        *value = (int)object.via.u64;
-        return true;
-    }
-
-    if (
-        object.type == MSGPACK_OBJECT_FLOAT32
-        || object.type == MSGPACK_OBJECT_FLOAT64
-    )
-    {
-        double number = object.via.f64;
-
-        if (number == 0.0 || number == 1.0)
-        {
-            *value = (int)number;
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static bool hmac_sha256(
-    const uint8_t *key,
-    size_t key_length,
-    const uint8_t *message,
-    size_t message_length,
-    uint8_t output[32]
-)
-{
-    EVP_MAC *mac = EVP_MAC_fetch(
-        NULL,
-        "HMAC",
-        NULL
-    );
-
-    EVP_MAC_CTX *context = mac != NULL
-        ? EVP_MAC_CTX_new(mac)
-        : NULL;
-
-    char digest_name[] = "SHA256";
-
-    OSSL_PARAM parameters[] = {
-        OSSL_PARAM_construct_utf8_string(
-            OSSL_MAC_PARAM_DIGEST,
-            digest_name,
-            0
-        ),
-        OSSL_PARAM_construct_end(),
-    };
-
-    size_t output_length = 0;
-
-    bool success =
-        context != NULL
-        && EVP_MAC_init(
-            context,
-            key,
-            key_length,
-            parameters
-        ) == 1
-        && EVP_MAC_update(
-            context,
-            message,
-            message_length
-        ) == 1
-        && EVP_MAC_final(
-            context,
-            output,
-            &output_length,
-            32
-        ) == 1
-        && output_length == 32;
-
-    EVP_MAC_CTX_free(context);
-    EVP_MAC_free(mac);
-
-    return success;
-}
-
-static bool derive_session_key(
-    const uint8_t *server_nonce,
-    const uint8_t *client_nonce
-)
-{
-    uint8_t salt[32];
-
-    memcpy(&salt[0], server_nonce, 16);
-    memcpy(&salt[16], client_nonce, 16);
-
-    EVP_KDF *kdf = EVP_KDF_fetch(
-        NULL,
-        "HKDF",
-        NULL
-    );
-
-    EVP_KDF_CTX *context = kdf != NULL
-        ? EVP_KDF_CTX_new(kdf)
-        : NULL;
-
-    char digest_name[] = "SHA256";
-    char info[] = "SCADA-ENC-v1";
-
-    OSSL_PARAM parameters[] = {
-        OSSL_PARAM_construct_utf8_string(
-            OSSL_KDF_PARAM_DIGEST,
-            digest_name,
-            0
-        ),
-        OSSL_PARAM_construct_octet_string(
-            OSSL_KDF_PARAM_KEY,
-            (void *)configuration.api_key_token,
-            strlen(configuration.api_key_token)
-        ),
-        OSSL_PARAM_construct_octet_string(
-            OSSL_KDF_PARAM_SALT,
-            salt,
-            sizeof salt
-        ),
-        OSSL_PARAM_construct_octet_string(
-            OSSL_KDF_PARAM_INFO,
-            info,
-            strlen(info)
-        ),
-        OSSL_PARAM_construct_end(),
-    };
-
-    bool success =
-        context != NULL
-        && EVP_KDF_derive(
-            context,
-            session_key,
-            sizeof session_key,
-            parameters
-        ) == 1;
-
-    EVP_KDF_CTX_free(context);
-    EVP_KDF_free(kdf);
-
-    session_key_available = success;
-
-    return success;
-}
-
-static bool aes_gcm_encrypt(
-    const uint8_t *plaintext,
-    size_t plaintext_length,
-    const uint8_t nonce[12],
-    const uint8_t aad[16],
-    uint8_t **ciphertext,
-    uint8_t gcm_tag[16]
-)
-{
-    if (!session_key_available)
-    {
-        return false;
-    }
-
-    EVP_CIPHER_CTX *context = EVP_CIPHER_CTX_new();
-
-    *ciphertext = malloc(plaintext_length);
-
-    if (context == NULL || *ciphertext == NULL)
-    {
-        EVP_CIPHER_CTX_free(context);
-        free(*ciphertext);
-        *ciphertext = NULL;
-        return false;
-    }
-
-    int output_length = 0;
-    int total_length = 0;
-
-    bool success =
-        EVP_EncryptInit_ex2(
-            context,
-            EVP_aes_256_gcm(),
-            session_key,
-            nonce,
-            NULL
-        ) == 1
-        && EVP_EncryptUpdate(
-            context,
-            NULL,
-            &output_length,
-            aad,
-            16
-        ) == 1
-        && EVP_EncryptUpdate(
-            context,
-            *ciphertext,
-            &output_length,
-            plaintext,
-            (int)plaintext_length
-        ) == 1;
-
-    total_length = output_length;
-
-    success = success
-        && EVP_EncryptFinal_ex(
-            context,
-            *ciphertext + total_length,
-            &output_length
-        ) == 1;
-
-    total_length += output_length;
-
-    success = success
-        && EVP_CIPHER_CTX_ctrl(
-            context,
-            EVP_CTRL_GCM_GET_TAG,
-            16,
-            gcm_tag
-        ) == 1
-        && (size_t)total_length == plaintext_length;
-
-    EVP_CIPHER_CTX_free(context);
-
-    if (!success)
-    {
-        free(*ciphertext);
-        *ciphertext = NULL;
-    }
-
-    return success;
-}
-
-static bool aes_gcm_decrypt(
-    const uint8_t *ciphertext,
-    size_t ciphertext_length,
-    const uint8_t nonce[12],
-    const uint8_t gcm_tag[16],
-    const uint8_t aad[16],
-    uint8_t **plaintext
-)
-{
-    if (!session_key_available)
-    {
-        return false;
-    }
-
-    EVP_CIPHER_CTX *context = EVP_CIPHER_CTX_new();
-
-    *plaintext = malloc(ciphertext_length);
-
-    if (context == NULL || *plaintext == NULL)
-    {
-        EVP_CIPHER_CTX_free(context);
-        free(*plaintext);
-        *plaintext = NULL;
-        return false;
-    }
-
-    int output_length = 0;
-    int total_length = 0;
-
-    bool success =
-        EVP_DecryptInit_ex2(
-            context,
-            EVP_aes_256_gcm(),
-            session_key,
-            nonce,
-            NULL
-        ) == 1
-        && EVP_DecryptUpdate(
-            context,
-            NULL,
-            &output_length,
-            aad,
-            16
-        ) == 1
-        && EVP_DecryptUpdate(
-            context,
-            *plaintext,
-            &output_length,
-            ciphertext,
-            (int)ciphertext_length
-        ) == 1;
-
-    total_length = output_length;
-
-    success = success
-        && EVP_CIPHER_CTX_ctrl(
-            context,
-            EVP_CTRL_GCM_SET_TAG,
-            16,
-            (void *)gcm_tag
-        ) == 1
-        && EVP_DecryptFinal_ex(
-            context,
-            *plaintext + total_length,
-            &output_length
-        ) == 1;
-
-    EVP_CIPHER_CTX_free(context);
-
-    if (!success)
-    {
-        free(*plaintext);
-        *plaintext = NULL;
-    }
-
-    return success;
+    size_t bucket = command_id_bucket(id, length);
+    entry->next_in_bucket = cache_buckets[bucket];
+    cache_buckets[bucket] = slot;
+    return entry;
 }
 
 
 /* ========================================================================== */
-/* STEP 6 OF 9 — MESSAGEPACK DTOs AND AES-256-GCM ENVELOPE */
+/* STEP 5 OF 9 — TLS + MQTT 3.1.1 SESSION SETTINGS                            */
+/*                                                                            */
+/*   MQTT 3.1.1, CleanSession=true, keep-alive 60 s                           */
+/*   TLS 1.2+ trusting only the copied CA, host name verified                 */
+/*   username = copied mqtt.username, password = API-key secret               */
+/*                                                                            */
+/* Paho MQTT C reads the trust anchor only from a file path, so the copied    */
+/* PEM is written once at startup to a private (0600) temporary file that is  */
+/* deleted at exit. When a trustStore is given, Paho does not load the system */
+/* CA store, so only the copied CA is trusted. TLS 1.0/1.1 are refused by     */
+/* OpenSSL 3 at its default security level, which is why OpenSSL 3 is        */
+/* required. There is no plaintext fallback and no "insecure" switch.         */
 /* ========================================================================== */
 
-static byte_buffer_t build_auth_response(
-    const uint8_t client_nonce[16],
-    const uint8_t proof[32]
-)
-{
-    msgpack_sbuffer buffer;
-    msgpack_packer packer;
-
-    msgpack_sbuffer_init(&buffer);
-    msgpack_packer_init(
-        &packer,
-        &buffer,
-        msgpack_sbuffer_write
-    );
-
-    msgpack_pack_array(&packer, 2);
-    pack_binary(&packer, client_nonce, 16);
-    pack_binary(&packer, proof, 32);
-
-    byte_buffer_t result = copy_msgpack_buffer(&buffer);
-
-    msgpack_sbuffer_destroy(&buffer);
-
-    return result;
-}
-
-static byte_buffer_t build_digital_input_telemetry(int input_value)
-{
-    msgpack_sbuffer buffer;
-    msgpack_packer packer;
-
-    msgpack_sbuffer_init(&buffer);
-    msgpack_packer_init(
-        &packer,
-        &buffer,
-        msgpack_sbuffer_write
-    );
-
-    /* TagFrameBatchDto = [ Frames, TraceId, SchemaVersion ] */
-    msgpack_pack_array(&packer, 3);
-
-    msgpack_pack_array(&packer, 1);
-
-    /* TagFrameDto = [ Address, ValNum, ValStr, TsUnixMs, Quality ] */
-    msgpack_pack_array(&packer, 5);
-    pack_string(&packer, INPUT_TAG_ADDRESS);
-    msgpack_pack_double(&packer, (double)input_value);
-    msgpack_pack_nil(&packer);
-    msgpack_pack_int64(&packer, 0);
-    msgpack_pack_int(&packer, 192);
-
-    msgpack_pack_nil(&packer);
-    msgpack_pack_int(&packer, 1);
-
-    byte_buffer_t result = copy_msgpack_buffer(&buffer);
-    msgpack_sbuffer_destroy(&buffer);
-
-    return result;
-}
-
-static byte_buffer_t build_command_result(
-    const char *command_id,
-    bool success,
-    const char *error_message,
-    int applied_value
-)
-{
-    msgpack_sbuffer buffer;
-    msgpack_packer packer;
-
-    msgpack_sbuffer_init(&buffer);
-    msgpack_packer_init(
-        &packer,
-        &buffer,
-        msgpack_sbuffer_write
-    );
-
-    msgpack_pack_array(&packer, 5);
-    pack_string(&packer, command_id);
-
-    if (success)
-    {
-        msgpack_pack_true(&packer);
-    }
-    else
-    {
-        msgpack_pack_false(&packer);
-    }
-
-    if (error_message == NULL)
-    {
-        msgpack_pack_nil(&packer);
-    }
-    else
-    {
-        pack_string(&packer, error_message);
-    }
-
-    if (success)
-    {
-        char data[64];
-
-        snprintf(
-            data,
-            sizeof data,
-            "{\"appliedValue\":%d}",
-            applied_value
-        );
-
-        pack_string(&packer, data);
-    }
-    else
-    {
-        msgpack_pack_nil(&packer);
-    }
-
-    msgpack_pack_int(&packer, 1);
-
-    byte_buffer_t result = copy_msgpack_buffer(&buffer);
-    msgpack_sbuffer_destroy(&buffer);
-
-    return result;
-}
-
-static byte_buffer_t encrypt_scadalgeria_payload(
-    byte_buffer_t inner_message
-)
-{
-    uint64_t sequence = reserve_next_sequence();
-    uint64_t timestamp_ms = current_unix_milliseconds();
-
-    uint8_t nonce[12];
-    uint8_t aad[16];
-    uint8_t gcm_tag[16];
-    uint8_t *ciphertext = NULL;
-
-    if (RAND_bytes(nonce, sizeof nonce) != 1)
-    {
-        fprintf(stderr, "Secure random generation failed\n");
-        exit(2);
-    }
-
-    build_envelope_aad(
-        sequence,
-        timestamp_ms,
-        aad
-    );
-
-    if (!aes_gcm_encrypt(
-        inner_message.data,
-        inner_message.length,
-        nonce,
-        aad,
-        &ciphertext,
-        gcm_tag
-    ))
-    {
-        fprintf(stderr, "AES-GCM encryption failed\n");
-        exit(2);
-    }
-
-    msgpack_sbuffer buffer;
-    msgpack_packer packer;
-
-    msgpack_sbuffer_init(&buffer);
-    msgpack_packer_init(
-        &packer,
-        &buffer,
-        msgpack_sbuffer_write
-    );
-
-    msgpack_pack_array(&packer, 6);
-    pack_string(&packer, configuration.api_key_id);
-    pack_binary(&packer, nonce, sizeof nonce);
-    pack_binary(&packer, ciphertext, inner_message.length);
-    pack_binary(&packer, gcm_tag, sizeof gcm_tag);
-    msgpack_pack_uint64(&packer, sequence);
-    msgpack_pack_uint64(&packer, timestamp_ms);
-
-    free(ciphertext);
-
-    byte_buffer_t result = copy_msgpack_buffer(&buffer);
-    msgpack_sbuffer_destroy(&buffer);
-
-    return result;
-}
-
-static byte_buffer_t decrypt_scadalgeria_payload(
-    const uint8_t *payload,
-    size_t payload_length
-)
-{
-    msgpack_unpacked unpacked;
-    msgpack_unpacked_init(&unpacked);
-
-    size_t offset = 0;
-
-    if (
-        !msgpack_unpack_next(
-            &unpacked,
-            (const char *)payload,
-            payload_length,
-            &offset
-        )
-        || unpacked.data.type != MSGPACK_OBJECT_ARRAY
-        || unpacked.data.via.array.size != 6
-    )
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "Malformed encrypted envelope\n");
-        exit(2);
-    }
-
-    msgpack_object *fields = unpacked.data.via.array.ptr;
-
-    char key_id[128];
-    const uint8_t *nonce;
-    const uint8_t *ciphertext;
-    const uint8_t *gcm_tag;
-    size_t nonce_length;
-    size_t ciphertext_length;
-    size_t tag_length;
-    uint64_t sequence;
-    uint64_t timestamp_ms;
-
-    bool valid =
-        read_object_string(fields[0], key_id, sizeof key_id)
-        && read_object_binary(fields[1], &nonce, &nonce_length)
-        && read_object_binary(fields[2], &ciphertext, &ciphertext_length)
-        && read_object_binary(fields[3], &gcm_tag, &tag_length)
-        && read_object_uint64(fields[4], &sequence)
-        && read_object_uint64(fields[5], &timestamp_ms)
-        && strcmp(key_id, configuration.api_key_id) == 0
-        && nonce_length == 12
-        && tag_length == 16;
-
-    if (!valid)
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "Encrypted envelope validation failed\n");
-        exit(2);
-    }
-
-    uint8_t aad[16];
-    uint8_t *plaintext = NULL;
-
-    build_envelope_aad(
-        sequence,
-        timestamp_ms,
-        aad
-    );
-
-    if (!aes_gcm_decrypt(
-        ciphertext,
-        ciphertext_length,
-        nonce,
-        gcm_tag,
-        aad,
-        &plaintext
-    ))
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "AES-GCM authentication failed\n");
-        exit(2);
-    }
-
-    msgpack_unpacked_destroy(&unpacked);
-
-    return (byte_buffer_t){
-        .data = plaintext,
-        .length = ciphertext_length,
-    };
-}
-
-
-/* ========================================================================== */
-/* STEP 7 OF 9 — MQTT HELPERS, AUTHENTICATION, AND TELEMETRY */
-/* ========================================================================== */
+#define MQTT_QOS                1
+#define KEEP_ALIVE_SECONDS      60
+#define CONNECT_TIMEOUT_SECONDS 15
+#define PUBLISH_TIMEOUT_MS      10000UL
 
 static MQTTClient mqtt_client;
+static char ca_file_path[4096];
+static bool session_ready = false;
+static volatile sig_atomic_t stop_requested = 0;
 
-static void publish_raw_qos1(
-    const char *topic,
-    byte_buffer_t payload
-)
+static void remove_ca_file(void)
 {
-    MQTTClient_message message = MQTTClient_message_initializer;
-    MQTTClient_deliveryToken token;
+    if (ca_file_path[0] != '\0') unlink(ca_file_path);
+    ca_file_path[0] = '\0';
+}
 
-    message.payload = payload.data;
-    message.payloadlen = (int)payload.length;
-    message.qos = MQTT_QOS;
-    message.retained = 0;
+static void write_private_ca_file(void)
+{
+    if (OpenSSL_version_num() < 0x30000000L) fail_configuration("OpenSSL 3.0 or newer is required (TLS 1.2 minimum)");
 
-    int rc = MQTTClient_publishMessage(
-        mqtt_client,
-        topic,
-        &message,
-        &token
-    );
+    const char *directory = getenv("TMPDIR");
+    if (directory == NULL || directory[0] == '\0') directory = "/tmp";
+    int written = snprintf(ca_file_path, sizeof ca_file_path, "%s/scadalgeria-ca-XXXXXX", directory);
+    if (written < 0 || (size_t)written >= sizeof ca_file_path) fail_configuration("TMPDIR path is too long");
 
-    if (rc != MQTTCLIENT_SUCCESS)
-    {
-        fprintf(stderr, "MQTT publish failed locally: %d\n", rc);
+    int descriptor = mkstemp(ca_file_path);            /* created with mode 0600 */
+    if (descriptor < 0) { ca_file_path[0] = '\0'; perror("mkstemp"); exit(2); }
+    atexit(remove_ca_file);
+
+    size_t length = strlen(configuration.ca_pem);
+    bool ok = fchmod(descriptor, S_IRUSR | S_IWUSR) == 0
+        && write(descriptor, configuration.ca_pem, length) == (ssize_t)length;
+    ok = close(descriptor) == 0 && ok;
+    if (!ok) { perror("write CA file"); exit(2); }
+
+    free(configuration.ca_pem);
+    configuration.ca_pem = NULL;
+}
+
+static int print_tls_error(const char *text, size_t length, void *context)
+{
+    (void)context;
+    fprintf(stderr, "TLS: %.*s", (int)length, text);
+    return 1;
+}
+
+static void create_mqtt_client(void)
+{
+    char server_uri[512];
+    int written = snprintf(server_uri, sizeof server_uri, "ssl://%s:%d", configuration.host, configuration.port);
+    if (written < 0 || (size_t)written >= sizeof server_uri) fail_configuration("The copied host is too long");
+
+    int rc = MQTTClient_create(&mqtt_client, server_uri, client_id, MQTTCLIENT_PERSISTENCE_NONE, NULL);
+    if (rc != MQTTCLIENT_SUCCESS) {
+        fprintf(stderr, "MQTTClient_create failed: %s\n", MQTTClient_strerror(rc));
         exit(2);
     }
-
-    rc = MQTTClient_waitForCompletion(
-        mqtt_client,
-        token,
-        10000L
-    );
-
-    if (rc != MQTTCLIENT_SUCCESS)
-    {
-        fprintf(stderr, "MQTT PUBACK wait failed: %d\n", rc);
-        exit(2);
-    }
-}
-
-static void publish_encrypted_message(
-    const char *topic,
-    byte_buffer_t inner_message
-)
-{
-    byte_buffer_t encrypted = encrypt_scadalgeria_payload(
-        inner_message
-    );
-
-    publish_raw_qos1(
-        topic,
-        encrypted
-    );
-
-    free_byte_buffer(encrypted);
-}
-
-static int subscribe_exact_qos1(
-    MQTTClient client,
-    const char *topic
-)
-{
-    /*
-     * MQTTClient_subscribe() only reports success/failure. The one-topic
-     * subscribeMany() variant also writes the broker's granted QoS back into
-     * the qos array, which lets this example reject a downgraded grant.
-     */
-    char *topics[1] = {
-        (char *)topic,
-    };
-
-    int granted_qos[1] = {
-        1,
-    };
-
-    int result = MQTTClient_subscribeMany(
-        client,
-        1,
-        topics,
-        granted_qos
-    );
-
-    if (result != MQTTCLIENT_SUCCESS)
-    {
-        return result;
-    }
-
-    if (granted_qos[0] != 1)
-    {
-        return MQTT_BAD_SUBSCRIBE;
-    }
-
-    return MQTTCLIENT_SUCCESS;
-}
-
-static void authenticate_with_scadalgeria(
-    const uint8_t *challenge_payload,
-    size_t challenge_length
-)
-{
-    msgpack_unpacked unpacked;
-    msgpack_unpacked_init(&unpacked);
-
-    size_t offset = 0;
-
-    if (
-        !msgpack_unpack_next(
-            &unpacked,
-            (const char *)challenge_payload,
-            challenge_length,
-            &offset
-        )
-        || unpacked.data.type != MSGPACK_OBJECT_ARRAY
-        || unpacked.data.via.array.size != 2
-    )
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "Malformed authentication challenge\n");
-        return;
-    }
-
-    msgpack_object *fields = unpacked.data.via.array.ptr;
-
-    const uint8_t *server_nonce;
-    size_t server_nonce_length;
-    uint64_t expires_at_ms;
-
-    bool valid =
-        read_object_binary(
-            fields[0],
-            &server_nonce,
-            &server_nonce_length
-        )
-        && read_object_uint64(
-            fields[1],
-            &expires_at_ms
-        )
-        && server_nonce_length == 16
-        && current_unix_milliseconds() < expires_at_ms;
-
-    if (!valid)
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "Expired or invalid authentication challenge\n");
-        return;
-    }
-
-    uint8_t client_nonce[16];
-
-    if (RAND_bytes(client_nonce, sizeof client_nonce) != 1)
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "Secure random generation failed\n");
-        return;
-    }
-
-    size_t client_id_length = strlen(configuration.client_id);
-    size_t proof_message_length = 32 + client_id_length;
-
-    uint8_t *proof_message = malloc(proof_message_length);
-
-    if (proof_message == NULL)
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        return;
-    }
-
-    memcpy(&proof_message[0], server_nonce, 16);
-    memcpy(&proof_message[16], client_nonce, 16);
-    memcpy(&proof_message[32], configuration.client_id, client_id_length);
-
-    uint8_t proof[32];
-
-    bool proof_ok = hmac_sha256(
-        (const uint8_t *)configuration.api_key_token,
-        strlen(configuration.api_key_token),
-        proof_message,
-        proof_message_length,
-        proof
-    );
-
-    free(proof_message);
-
-    if (
-        !proof_ok
-        || !derive_session_key(
-            server_nonce,
-            client_nonce
-        )
-    )
-    {
-        msgpack_unpacked_destroy(&unpacked);
-        fprintf(stderr, "Authentication cryptography failed\n");
-        return;
-    }
-
-    byte_buffer_t auth_response = build_auth_response(
-        client_nonce,
-        proof
-    );
-
-    publish_raw_qos1(
-        configuration.auth_response_topic,
-        auth_response
-    );
-
-    free_byte_buffer(auth_response);
-
-    /* Paho waits for SUBACK. MQTT_BAD_SUBSCRIBE means broker returned 0x80. */
-    int subscribe_result = MQTTClient_subscribe(
-        mqtt_client,
-        configuration.commands_topic,
-        MQTT_QOS
-    );
-
-    if (subscribe_result != MQTTCLIENT_SUCCESS)
-    {
-        session_key_available = false;
-        authenticated = false;
-
-        fprintf(
-            stderr,
-            "Post-auth command subscription rejected: %d\n",
-            subscribe_result
-        );
-
-        msgpack_unpacked_destroy(&unpacked);
-        return;
-    }
-
-    authenticated = true;
-
-    printf(
-        "SCADALGERIA session authenticated; telemetry and commands are enabled\n"
-    );
-
-    msgpack_unpacked_destroy(&unpacked);
-}
-
-static void publish_digital_input_telemetry(void)
-{
-    int input_value = read_digital_input();
-
-    byte_buffer_t telemetry = build_digital_input_telemetry(
-        input_value
-    );
-
-    publish_encrypted_message(
-        configuration.telemetry_topic,
-        telemetry
-    );
-
-    free_byte_buffer(telemetry);
-
-    printf(
-        "Telemetry sent: %s=%d\n",
-        INPUT_TAG_ADDRESS,
-        input_value
-    );
 }
 
 
 /* ========================================================================== */
-/* STEP 8 OF 9 — COMMAND VALIDATION, LOCAL ACTUATION, AND COMMAND RESULT */
-/* ========================================================================== */
-
-static void handle_scadalgeria_command(
-    const uint8_t *encrypted_payload,
-    size_t encrypted_length
-)
-{
-    byte_buffer_t plaintext = decrypt_scadalgeria_payload(
-        encrypted_payload,
-        encrypted_length
-    );
-
-    msgpack_unpacked unpacked;
-    msgpack_unpacked_init(&unpacked);
-
-    size_t offset = 0;
-
-    if (
-        !msgpack_unpack_next(
-            &unpacked,
-            (const char *)plaintext.data,
-            plaintext.length,
-            &offset
-        )
-        || unpacked.data.type != MSGPACK_OBJECT_ARRAY
-        || unpacked.data.via.array.size != 10
-    )
-    {
-        fprintf(stderr, "Malformed CommandDto\n");
-        msgpack_unpacked_destroy(&unpacked);
-        free_byte_buffer(plaintext);
-        return;
-    }
-
-    msgpack_object *fields = unpacked.data.via.array.ptr;
-
-    char command_id[MAX_COMMAND_ID + 1];
-    char tag_address[256];
-
-    if (
-        !read_object_string(
-            fields[0],
-            command_id,
-            sizeof command_id
-        )
-        || command_id[0] == '\0'
-        || !read_object_string(
-            fields[1],
-            tag_address,
-            sizeof tag_address
-        )
-    )
-    {
-        fprintf(stderr, "Command identity is malformed\n");
-        msgpack_unpacked_destroy(&unpacked);
-        free_byte_buffer(plaintext);
-        return;
-    }
-
-    byte_buffer_t cached_result = get_cached_command_result(
-        command_id
-    );
-
-    if (cached_result.data != NULL)
-    {
-        printf(
-            "Command redelivery detected: %s; returning cached result\n",
-            command_id
-        );
-
-        publish_encrypted_message(
-            configuration.command_result_topic,
-            cached_result
-        );
-
-        free_byte_buffer(cached_result);
-        msgpack_unpacked_destroy(&unpacked);
-        free_byte_buffer(plaintext);
-        return;
-    }
-
-    bool command_success = false;
-    int applied_value = 0;
-    char error_message[257] = {0};
-
-    uint64_t expiry_epoch_seconds;
-    uint64_t schema_version;
-    bool requires_confirmation;
-    bool confirmed;
-
-    if (
-        !read_object_uint64(
-            fields[9],
-            &schema_version
-        )
-        || schema_version != 2
-    )
-    {
-        snprintf(
-            error_message,
-            sizeof error_message,
-            "Unsupported CommandDto schema version"
-        );
-    }
-    else if (strcmp(tag_address, OUTPUT_TAG_ADDRESS) != 0)
-    {
-        snprintf(
-            error_message,
-            sizeof error_message,
-            "Unsupported command address: %s",
-            tag_address
-        );
-    }
-    else if (
-        !read_object_uint64(
-            fields[4],
-            &expiry_epoch_seconds
-        )
-        || expiry_epoch_seconds <= current_unix_milliseconds() / 1000ULL
-    )
-    {
-        snprintf(
-            error_message,
-            sizeof error_message,
-            "Command expired or has invalid Expiry"
-        );
-    }
-    else if (
-        !read_object_boolean(
-            fields[7],
-            &requires_confirmation
-        )
-        || !read_object_boolean(
-            fields[8],
-            &confirmed
-        )
-    )
-    {
-        snprintf(
-            error_message,
-            sizeof error_message,
-            "Command confirmation fields must be booleans"
-        );
-    }
-    else if (requires_confirmation && !confirmed)
-    {
-        snprintf(
-            error_message,
-            sizeof error_message,
-            "Command requires operator confirmation"
-        );
-    }
-    else if (!read_output_bit(fields[2], &applied_value))
-    {
-        snprintf(
-            error_message,
-            sizeof error_message,
-            "do.output1 accepts only 0 or 1"
-        );
-    }
-    else
-    {
-        write_digital_output(applied_value);
-        command_success = true;
-
-        printf(
-            "Command applied: %s=%d\n",
-            OUTPUT_TAG_ADDRESS,
-            applied_value
-        );
-    }
-
-    byte_buffer_t result = build_command_result(
-        command_id,
-        command_success,
-        command_success ? NULL : error_message,
-        applied_value
-    );
-
-    remember_command_result(
-        command_id,
-        result.data,
-        result.length
-    );
-
-    publish_encrypted_message(
-        configuration.command_result_topic,
-        result
-    );
-
-    free_byte_buffer(result);
-    msgpack_unpacked_destroy(&unpacked);
-    free_byte_buffer(plaintext);
-}
-
-
-/* ========================================================================== */
-/* STEP 9 OF 9 — MQTT 3.1.1 LIFECYCLE, RECONNECT, AND MAIN LOOP */
+/* STEP 6 OF 9 — MESSAGEPACK PACKET v2 CODEC                                  */
 /*                                                                            */
-/* MQTTClient_receive() uses a short timeout so the same thread can service   */
-/* incoming broker traffic and the one-second telemetry timer.                */
+/*   Packet        = [ 2, Sequence:uint64, TransmitTimestampUnixMs:uint64,    */
+/*                     Body ]                                                 */
+/*   TagFrameBatch = [ Frames, TraceId|nil, 1 ]                               */
+/*   TagFrame      = [ Address, ValNum|nil, ValStr|nil, TsUnixMs, Quality ]   */
+/*   Command       = [ Id, TagAddress, Value, Timestamp(ext -1), Expiry,      */
+/*                     LeasedUntil|nil, TraceId|nil, RequiresConfirmation,    */
+/*                     Confirmed, 2 ]                                         */
+/*   CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]    */
+/*                                                                            */
+/* Body is a nested native MessagePack value, never a byte string. The writer */
+/* fills one static buffer; the reader walks the received payload in place.   */
 /* ========================================================================== */
 
-static void clear_authenticated_session(void)
-{
-    OPENSSL_cleanse(
-        session_key,
-        sizeof session_key
-    );
+#define PACKET_VERSION   2
+#define MAX_PACKET_BYTES 1048576
+#define QUALITY_GOOD     192
+#define MAX_SKIP_DEPTH   16
 
-    session_key_available = false;
-    authenticated = false;
+/* ---- writer ---------------------------------------------------------- */
+
+typedef struct
+{
+    uint8_t data[1024];      /* largest packet: a result with a 128-byte Id + 256-byte error */
+    size_t length;
+    bool overflow;
+} packet_writer_t;
+
+static packet_writer_t packet_writer;
+
+static void put_bytes(packet_writer_t *writer, const void *bytes, size_t count)
+{
+    if (writer->overflow || count > sizeof writer->data - writer->length) { writer->overflow = true; return; }
+    memcpy(writer->data + writer->length, bytes, count);
+    writer->length += count;
 }
 
-static bool connect_and_start_authentication(void)
+static void put_big_endian(packet_writer_t *writer, uint8_t marker, uint64_t value, int byte_count)
 {
-    clear_authenticated_session();
+    uint8_t bytes[9];
+    bytes[0] = marker;
+    for (int i = 0; i < byte_count; ++i) bytes[1 + i] = (uint8_t)(value >> (8 * (byte_count - 1 - i)));
+    put_bytes(writer, bytes, (size_t)byte_count + 1);
+}
 
-    MQTTClient_connectOptions options =
-        MQTTClient_connectOptions_initializer;
+static void write_nil(packet_writer_t *writer) { put_bytes(writer, "\xc0", 1); }
 
+static void write_bool(packet_writer_t *writer, bool value) { put_bytes(writer, value ? "\xc3" : "\xc2", 1); }
+
+static void write_array(packet_writer_t *writer, uint8_t count)      /* our arrays are < 16 */
+{
+    uint8_t marker = (uint8_t)(0x90 | count);
+    put_bytes(writer, &marker, 1);
+}
+
+static void write_uint(packet_writer_t *writer, uint64_t value)
+{
+    if (value <= 0x7F) { uint8_t fixint = (uint8_t)value; put_bytes(writer, &fixint, 1); }
+    else if (value <= 0xFF) put_big_endian(writer, 0xcc, value, 1);
+    else if (value <= 0xFFFF) put_big_endian(writer, 0xcd, value, 2);
+    else if (value <= 0xFFFFFFFFu) put_big_endian(writer, 0xce, value, 4);
+    else put_big_endian(writer, 0xcf, value, 8);
+}
+
+static void write_float64(packet_writer_t *writer, double value)    /* always 0xcb */
+{
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    put_big_endian(writer, 0xcb, bits, 8);
+}
+
+static void write_str(packet_writer_t *writer, const char *text, size_t length)
+{
+    if (length < 32) { uint8_t marker = (uint8_t)(0xa0 | length); put_bytes(writer, &marker, 1); }
+    else if (length <= 0xFF) put_big_endian(writer, 0xd9, length, 1);
+    else put_big_endian(writer, 0xda, length, 2);                   /* bounded strings only */
+    put_bytes(writer, text, length);
+}
+
+static void begin_packet(packet_writer_t *writer)
+{
+    writer->length = 0;
+    writer->overflow = false;
+    write_array(writer, 4);
+    write_uint(writer, PACKET_VERSION);
+    write_uint(writer, next_sequence());
+    write_uint(writer, current_unix_milliseconds());
+}
+
+static void encode_telemetry(packet_writer_t *writer, int value)
+{
+    begin_packet(writer);
+    write_array(writer, 3);                       /* TagFrameBatch */
+    write_array(writer, 1);                       /* Frames */
+    write_array(writer, 5);                       /* TagFrame */
+    write_str(writer, INPUT_TAG_ADDRESS, sizeof INPUT_TAG_ADDRESS - 1);
+    write_float64(writer, value ? 1.0 : 0.0);     /* Boolean -> ValNum 0.0 / 1.0 */
+    write_nil(writer);                            /* ValStr */
+    write_uint(writer, 0);                        /* TsUnixMs 0: platform stamps capture time */
+    write_uint(writer, QUALITY_GOOD);
+    write_nil(writer);                            /* TraceId */
+    write_uint(writer, 1);                        /* SchemaVersion */
+}
+
+static void encode_command_result(packet_writer_t *writer, const command_result_t *result)
+{
+    begin_packet(writer);
+    write_array(writer, 5);
+    write_str(writer, result->command_id, result->id_length);
+    write_bool(writer, result->success);
+    if (result->success) {
+        char data[32];
+        int length = snprintf(data, sizeof data, "{\"appliedValue\":%d}", result->applied_value);
+        write_nil(writer);
+        write_str(writer, data, (size_t)length);
+    } else {
+        write_str(writer, result->error_message, result->error_length);
+        write_nil(writer);
+    }
+    write_uint(writer, 1);
+}
+
+/* ---- reader ---------------------------------------------------------- */
+
+typedef enum { VALUE_NIL, VALUE_BOOL, VALUE_INT, VALUE_UINT, VALUE_FLOAT, VALUE_STR, VALUE_OTHER } value_kind_t;
+
+typedef struct
+{
+    value_kind_t kind;
+    bool boolean;
+    int64_t integer;          /* VALUE_INT: any value that fits int64 */
+    uint64_t big_integer;     /* VALUE_UINT: uint64 above INT64_MAX */
+    double number;
+    const char *text;         /* VALUE_STR: points into the payload */
+    uint32_t length;
+} value_t;
+
+typedef struct
+{
+    const uint8_t *cursor;
+    const uint8_t *end;
+} packet_reader_t;
+
+static const uint8_t *take(packet_reader_t *reader, uint64_t count)
+{
+    if ((uint64_t)(reader->end - reader->cursor) < count) return NULL;
+    const uint8_t *start = reader->cursor;
+    reader->cursor += count;
+    return start;
+}
+
+static bool take_big_endian(packet_reader_t *reader, int byte_count, uint64_t *value)
+{
+    const uint8_t *bytes = take(reader, (size_t)byte_count);
+    if (bytes == NULL) return false;
+    *value = 0;
+    for (int i = 0; i < byte_count; ++i) *value = (*value << 8) | bytes[i];
+    return true;
+}
+
+static bool skip_items(packet_reader_t *reader, uint64_t count, int depth);
+
+/* Reads one value. Scalars are decoded; bin, ext (including the Timestamp  */
+/* extension type -1), arrays and maps are skipped and reported as OTHER.   */
+static bool read_value(packet_reader_t *reader, value_t *value, int depth)
+{
+    const uint8_t *marker_byte = take(reader, 1);
+    if (marker_byte == NULL || depth > MAX_SKIP_DEPTH) return false;
+    uint8_t marker = *marker_byte;
+    uint64_t raw = 0;
+    memset(value, 0, sizeof *value);
+    value->kind = VALUE_OTHER;
+
+    if (marker <= 0x7f) { value->kind = VALUE_INT; value->integer = marker; return true; }
+    if (marker >= 0xe0) { value->kind = VALUE_INT; value->integer = (int8_t)marker; return true; }
+    if ((marker & 0xe0) == 0xa0) { raw = marker & 0x1f; goto string; }
+    if ((marker & 0xf0) == 0x90) return skip_items(reader, marker & 0x0f, depth + 1);
+    if ((marker & 0xf0) == 0x80) return skip_items(reader, (uint64_t)(marker & 0x0f) * 2, depth + 1);
+
+    switch (marker) {
+    case 0xc0: value->kind = VALUE_NIL; return true;
+    case 0xc2: case 0xc3: value->kind = VALUE_BOOL; value->boolean = marker == 0xc3; return true;
+    case 0xcc: case 0xcd: case 0xce: case 0xcf:
+        if (!take_big_endian(reader, 1 << (marker - 0xcc), &raw)) return false;
+        if (raw > INT64_MAX) { value->kind = VALUE_UINT; value->big_integer = raw; }
+        else { value->kind = VALUE_INT; value->integer = (int64_t)raw; }
+        return true;
+    case 0xd0: case 0xd1: case 0xd2: case 0xd3: {
+        int byte_count = 1 << (marker - 0xd0);
+        if (!take_big_endian(reader, byte_count, &raw)) return false;
+        int shift = 64 - 8 * byte_count;                  /* sign-extend */
+        value->kind = VALUE_INT;
+        value->integer = shift ? (int64_t)(raw << shift) >> shift : (int64_t)raw;
+        return true;
+    }
+    case 0xca: {
+        if (!take_big_endian(reader, 4, &raw)) return false;
+        uint32_t bits = (uint32_t)raw; float number;
+        memcpy(&number, &bits, sizeof number);
+        value->kind = VALUE_FLOAT; value->number = number;
+        return true;
+    }
+    case 0xcb:
+        if (!take_big_endian(reader, 8, &raw)) return false;
+        memcpy(&value->number, &raw, sizeof value->number);
+        value->kind = VALUE_FLOAT;
+        return true;
+    case 0xd9: case 0xda: case 0xdb:
+        if (!take_big_endian(reader, 1 << (marker - 0xd9), &raw)) return false;
+        goto string;
+    case 0xc4: case 0xc5: case 0xc6:                       /* bin 8/16/32 */
+        return take_big_endian(reader, 1 << (marker - 0xc4), &raw) && take(reader, raw) != NULL;
+    case 0xd4: return take(reader, 1 + 1) != NULL;          /* fixext 1..16: type + data */
+    case 0xd5: return take(reader, 1 + 2) != NULL;
+    case 0xd6: return take(reader, 1 + 4) != NULL;          /* Timestamp 32 */
+    case 0xd7: return take(reader, 1 + 8) != NULL;          /* Timestamp 64 */
+    case 0xd8: return take(reader, 1 + 16) != NULL;
+    case 0xc7: case 0xc8: case 0xc9:                        /* ext 8/16/32 (Timestamp 96 = ext8 len 12) */
+        return take_big_endian(reader, 1 << (marker - 0xc7), &raw) && take(reader, 1 + raw) != NULL;
+    case 0xdc: case 0xdd:                                   /* array 16/32 */
+        return take_big_endian(reader, 2 << (marker - 0xdc), &raw) && skip_items(reader, raw, depth + 1);
+    case 0xde: case 0xdf:                                   /* map 16/32 */
+        return take_big_endian(reader, 2 << (marker - 0xde), &raw) && skip_items(reader, raw * 2, depth + 1);
+    default:
+        return false;                                       /* 0xc1 is never used */
+    }
+
+string:
+    value->text = (const char *)take(reader, raw);
+    value->kind = VALUE_STR;
+    value->length = (uint32_t)raw;
+    return value->text != NULL;
+}
+
+/* Every item consumes at least one byte, so skipping is O(payload length). */
+static bool skip_items(packet_reader_t *reader, uint64_t count, int depth)
+{
+    value_t ignored;
+    for (uint64_t i = 0; i < count; ++i)
+        if (!read_value(reader, &ignored, depth)) return false;
+    return true;
+}
+
+static bool read_array_header(packet_reader_t *reader, uint32_t *count)
+{
+    const uint8_t *marker = take(reader, 1);
+    uint64_t raw = 0;
+    if (marker == NULL) return false;
+    if ((*marker & 0xf0) == 0x90) { *count = *marker & 0x0f; return true; }
+    if (*marker == 0xdc && take_big_endian(reader, 2, &raw)) { *count = (uint32_t)raw; return true; }
+    if (*marker == 0xdd && take_big_endian(reader, 4, &raw)) { *count = (uint32_t)raw; return true; }
+    return false;
+}
+
+static bool is_positive_integer(const value_t *value)
+{
+    return value->kind == VALUE_UINT || (value->kind == VALUE_INT && value->integer > 0);
+}
+
+#define COMMAND_FIELDS 10
+
+typedef struct
+{
+    uint32_t field_count;
+    value_t fields[COMMAND_FIELDS];   /* fields beyond 10 are read and discarded */
+} command_t;
+
+/* Validates the packet envelope and decodes the Command body in place. */
+static bool decode_command(const uint8_t *payload, size_t length, command_t *command)
+{
+    if (payload == NULL || length == 0 || length > MAX_PACKET_BYTES) return false;
+    packet_reader_t reader = { payload, payload + length };
+    uint32_t packet_fields = 0;
+    value_t version, sequence, timestamp;
+
+    if (!read_array_header(&reader, &packet_fields) || packet_fields != 4
+        || !read_value(&reader, &version, 0) || version.kind != VALUE_INT || version.integer != PACKET_VERSION
+        || !read_value(&reader, &sequence, 0) || !is_positive_integer(&sequence)
+        || !read_value(&reader, &timestamp, 0) || !is_positive_integer(&timestamp)
+        || !read_array_header(&reader, &command->field_count))
+        return false;
+
+    for (uint32_t i = 0; i < command->field_count; ++i) {
+        value_t extra;
+        if (!read_value(&reader, i < COMMAND_FIELDS ? &command->fields[i] : &extra, 1)) return false;
+    }
+    return reader.cursor == reader.end;           /* no trailing bytes */
+}
+
+
+/* ========================================================================== */
+/* STEP 7 OF 9 — TELEMETRY: ON CHANGE + HEARTBEAT + TOKEN BUCKET              */
+/*                                                                            */
+/* di.input1 is sent when it changes and re-sent every                        */
+/* heartbeatTimeoutSeconds/2 so the connection stays online. The token bucket */
+/* enforces the copied sustainedBatchesPerSecond / burstCapacity. When no     */
+/* token is available only a "pending" flag is kept: the latest value wins,  */
+/* nothing queues. TsUnixMs = 0 asks the platform to stamp the capture time.  */
+/* ========================================================================== */
+
+static double bucket_tokens;
+static uint64_t bucket_updated_ms;
+
+static bool mqtt_publish(const char *topic, const packet_writer_t *writer)
+{
+    if (writer->overflow) { fprintf(stderr, "Packet does not fit the encode buffer\n"); return false; }
+
+    MQTTClient_deliveryToken token = 0;
+    int rc = MQTTClient_publish(mqtt_client, topic, (int)writer->length, writer->data, MQTT_QOS, 0, &token);
+    if (rc == MQTTCLIENT_SUCCESS) rc = MQTTClient_waitForCompletion(mqtt_client, token, PUBLISH_TIMEOUT_MS);
+    if (rc != MQTTCLIENT_SUCCESS) {
+        fprintf(stderr, "MQTT publish failed: %s\n", MQTTClient_strerror(rc));
+        session_ready = false;                   /* the main loop reconnects */
+        return false;
+    }
+    return true;
+}
+
+static void initialize_token_bucket(void)
+{
+    bucket_tokens = configuration.burst_capacity;
+    bucket_updated_ms = monotonic_milliseconds();
+}
+
+static bool take_telemetry_token(uint64_t now_ms)
+{
+    bucket_tokens += (double)(now_ms - bucket_updated_ms) / 1000.0 * configuration.batches_per_second;
+    if (bucket_tokens > configuration.burst_capacity) bucket_tokens = configuration.burst_capacity;
+    bucket_updated_ms = now_ms;
+    if (bucket_tokens >= 1.0) { bucket_tokens -= 1.0; return true; }
+    return false;
+}
+
+static bool publish_digital_input(int value)
+{
+    encode_telemetry(&packet_writer, value);
+    if (!mqtt_publish(configuration.telemetry_topic, &packet_writer)) return false;
+    printf("Telemetry sent: %s=%d\n", INPUT_TAG_ADDRESS, value);
+    return true;
+}
+
+
+/* ========================================================================== */
+/* STEP 8 OF 9 — COMMAND VALIDATION, ACTUATION, AND RESULT                    */
+/*                                                                            */
+/* Order: decode → dedupe by Id (cached result re-sent, no actuation) →       */
+/* validate (field count, schema, address, expiry, confirmation, value) →     */
+/* actuate → cache → publish result.                                          */
+/* ========================================================================== */
+
+static bool parse_output_bit(const value_t *value, int *bit)
+{
+    if (value->kind == VALUE_BOOL) { *bit = value->boolean ? 1 : 0; return true; }
+    if (value->kind == VALUE_INT && (value->integer == 0 || value->integer == 1)) { *bit = (int)value->integer; return true; }
+    if (value->kind == VALUE_FLOAT && (value->number == 0.0 || value->number == 1.0)) { *bit = (int)value->number; return true; }
+    return false;
+}
+
+static void reject(command_result_t *result, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
+static void reject(command_result_t *result, const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int length = vsnprintf(result->error_message, sizeof result->error_message, format, arguments);
+    va_end(arguments);
+    result->success = false;
+    result->error_length = (uint16_t)(length < 0 ? 0 : length > MAX_ERROR_MESSAGE ? MAX_ERROR_MESSAGE : length);
+    printf("Command rejected: %s\n", result->error_message);
+}
+
+static void execute_command(const command_t *command, command_result_t *result)
+{
+    const value_t *fields = command->fields;
+    int output_value = 0;
+
+    if (command->field_count != COMMAND_FIELDS) {
+        reject(result, "Command must contain exactly 10 fields");
+    } else if (fields[9].kind != VALUE_INT || fields[9].integer != 2) {
+        if (fields[9].kind == VALUE_INT) reject(result, "Unsupported command schema version %lld", (long long)fields[9].integer);
+        else reject(result, "Unsupported command schema version");
+    } else if (fields[1].kind != VALUE_STR || fields[1].length != sizeof OUTPUT_TAG_ADDRESS - 1
+               || memcmp(fields[1].text, OUTPUT_TAG_ADDRESS, fields[1].length) != 0) {
+        if (fields[1].kind == VALUE_STR) reject(result, "Unsupported command address: %.*s", (int)(fields[1].length > 128 ? 128 : fields[1].length), fields[1].text);
+        else reject(result, "Unsupported command address");
+    } else if (fields[4].kind != VALUE_UINT
+               && (fields[4].kind != VALUE_INT || fields[4].integer <= (int64_t)(current_unix_milliseconds() / 1000u))) {
+        reject(result, "Command expired");
+    } else if (fields[7].kind == VALUE_BOOL && fields[7].boolean
+               && !(fields[8].kind == VALUE_BOOL && fields[8].boolean)) {
+        reject(result, "Command requires operator confirmation");
+    } else if (!parse_output_bit(&fields[2], &output_value)) {
+        reject(result, "%s accepts only 0 or 1", OUTPUT_TAG_ADDRESS);
+    } else if (!write_digital_output(output_value)) {
+        reject(result, "Unable to write %s", OUTPUT_TAG_ADDRESS);
+    } else {
+        result->success = true;
+        result->applied_value = output_value;
+        printf("Command applied: %s=%d\n", OUTPUT_TAG_ADDRESS, output_value);
+    }
+}
+
+static void publish_command_result(const command_result_t *result)
+{
+    encode_command_result(&packet_writer, result);
+    (void)mqtt_publish(configuration.results_topic, &packet_writer);
+}
+
+static void handle_command(const uint8_t *payload, size_t length)
+{
+    command_t command;
+    if (!decode_command(payload, length, &command)) {
+        fprintf(stderr, "Command packet dropped: Unsupported command packet\n");
+        return;
+    }
+    const value_t *id = &command.fields[0];
+    if (command.field_count == 0 || id->kind != VALUE_STR || id->length == 0 || id->length > MAX_COMMAND_ID) {
+        fprintf(stderr, "Command packet dropped: Command without a valid Id\n");
+        return;
+    }
+
+    const command_result_t *cached = find_cached_result(id->text, id->length);
+    if (cached != NULL) {
+        printf("Command redelivery %.*s: re-sending cached result\n", (int)id->length, id->text);
+        publish_command_result(cached);
+        return;
+    }
+
+    command_result_t *result = reserve_cached_result(id->text, id->length);
+    execute_command(&command, result);   /* the result is cached before it is published */
+    publish_command_result(result);
+}
+
+
+/* ========================================================================== */
+/* STEP 9 OF 9 — MQTT LIFECYCLE, RECONNECT, AND MAIN LOOP                     */
+/*                                                                            */
+/* CONNACK 4 (bad credentials) and 5 (not authorized) are permanent: stop     */
+/* instead of hammering the broker. Other failures reconnect with backoff     */
+/* 1 s → 60 s plus jitter. The session is ready after the commands SUBACK     */
+/* grants QoS 1. MQTTClient_receive() with a short timeout lets one thread    */
+/* serve broker traffic, keep-alive and 20 Hz input sampling.                 */
+/* ========================================================================== */
+
+typedef enum { SESSION_READY, SESSION_RETRY, SESSION_STOP } session_outcome_t;
+
+static void request_stop(int signal_number)
+{
+    (void)signal_number;
+    stop_requested = 1;
+}
+
+static session_outcome_t open_session(void)
+{
+    MQTTClient_SSLOptions tls = MQTTClient_SSLOptions_initializer;
+    tls.trustStore = ca_file_path;          /* only the copied CA is trusted */
+    tls.enableServerCertAuth = 1;           /* verify the certificate chain */
+    tls.verify = 1;                         /* verify the host name */
+    tls.sslVersion = MQTT_SSL_VERSION_TLS_1_2;
+    tls.ssl_error_cb = print_tls_error;
+
+    MQTTClient_connectOptions options = MQTTClient_connectOptions_initializer;
     options.MQTTVersion = MQTTVERSION_3_1_1;
     options.cleansession = 1;
-    options.username = configuration.mqtt_username;
+    options.keepAliveInterval = KEEP_ALIVE_SECONDS;
+    options.connectTimeout = CONNECT_TIMEOUT_SECONDS;
+    options.username = configuration.username;
+    options.password = api_key_secret;      /* never logged */
+    options.ssl = &tls;
 
-    /* The Direct Firmware API token is not an MQTT password. */
-    options.password = "";
-
-    int connect_result = MQTTClient_connect(
-        mqtt_client,
-        &options
-    );
-
-    if (connect_result != MQTTCLIENT_SUCCESS)
-    {
-        fprintf(
-            stderr,
-            "MQTT CONNECT failed: %d\n",
-            connect_result
-        );
-
-        return false;
+    int rc = MQTTClient_connect(mqtt_client, &options);
+    if (rc == 4 || rc == 5) {
+        fprintf(stderr, "MQTT CONNECT rejected: return code %d\n", rc);
+        fprintf(stderr, "Check the API-key secret, its scopes and its connection binding\n");
+        return SESSION_STOP;
     }
-
-    int subscribe_result = MQTTClient_subscribe(
-        mqtt_client,
-        configuration.auth_challenge_topic,
-        MQTT_QOS
-    );
-
-    if (subscribe_result != MQTTCLIENT_SUCCESS)
-    {
-        fprintf(
-            stderr,
-            "Pre-auth challenge subscription failed: %d\n",
-            subscribe_result
-        );
-
-        MQTTClient_disconnect(
-            mqtt_client,
-            1000
-        );
-
-        return false;
+    if (rc != MQTTCLIENT_SUCCESS) {
+        fprintf(stderr, "Connect failed: %s (%d)\n", rc > 0 ? "CONNACK refused" : MQTTClient_strerror(rc), rc);
+        return SESSION_RETRY;
     }
+    printf("MQTTS connected as %s; subscribing to commands\n", client_id);
 
-    printf(
-        "MQTT connected; waiting for a fresh SCADALGERIA challenge\n"
-    );
+    char *topics[1] = { configuration.commands_topic };
+    int granted_qos[1] = { MQTT_QOS };
+    rc = MQTTClient_subscribeMany(mqtt_client, 1, topics, granted_qos);   /* waits for SUBACK */
+    if (rc != MQTTCLIENT_SUCCESS) {
+        fprintf(stderr, "Command subscription failed: %s\n", MQTTClient_strerror(rc));
+        MQTTClient_disconnect(mqtt_client, 0);
+        return SESSION_RETRY;
+    }
+    if (granted_qos[0] != MQTT_QOS) {
+        fprintf(stderr, "Command subscription refused (does the API key have the 'Read commands' scope?)\n");
+        MQTTClient_disconnect(mqtt_client, 0);
+        return SESSION_STOP;
+    }
+    printf("Session ready: telemetry and commands enabled\n");
+    return SESSION_READY;
+}
 
+static void wait_before_reconnect(double *delay_seconds)
+{
+    uint16_t random_value = 0;
+    (void)RAND_bytes((unsigned char *)&random_value, sizeof random_value);
+    double wait = *delay_seconds + (*delay_seconds / 2) * (random_value / 65535.0);
+    printf("Reconnecting in %.1f s\n", wait);
+
+    uint64_t until = monotonic_milliseconds() + (uint64_t)(wait * 1000);
+    const struct timespec slice = { 0, 100 * 1000 * 1000 };
+    while (!stop_requested && monotonic_milliseconds() < until) nanosleep(&slice, NULL);
+
+    *delay_seconds = *delay_seconds * 2 > 60 ? 60 : *delay_seconds * 2;
+}
+
+/* Returns false when the connection was lost. */
+static bool service_incoming(unsigned long timeout_ms)
+{
+    char *topic = NULL;
+    int topic_length = 0;
+    MQTTClient_message *message = NULL;
+
+    int rc = MQTTClient_receive(mqtt_client, &topic, &topic_length, &message, timeout_ms);
+    if (rc != MQTTCLIENT_SUCCESS && rc != MQTTCLIENT_TOPICNAME_TRUNCATED) return false;
+
+    if (message != NULL) {
+        if (topic != NULL && strcmp(topic, configuration.commands_topic) == 0)
+            handle_command(message->payload, (size_t)message->payloadlen);
+        MQTTClient_freeMessage(&message);
+    }
+    if (topic != NULL) MQTTClient_free(topic);
     return true;
 }
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    signal(SIGINT, request_stop);
+    signal(SIGTERM, request_stop);
+
     load_configuration();
-    load_device_state();
+    load_secret();
+    create_client_id();
     initialize_digital_io();
+    initialize_result_cache();
+    write_private_ca_file();
+    create_mqtt_client();
+    initialize_token_bucket();
 
-    char broker_uri[512];
+    double reconnect_delay = 1.0;
+    int last_sent_value = -1;               /* -1: nothing sent in this session */
+    bool pending = false;
+    uint64_t next_heartbeat_ms = 0;
 
-    snprintf(
-        broker_uri,
-        sizeof broker_uri,
-        "tcp://%s:%d",
-        configuration.host,
-        configuration.port
-    );
-
-    int create_result = MQTTClient_create(
-        &mqtt_client,
-        broker_uri,
-        configuration.client_id,
-        MQTTCLIENT_PERSISTENCE_NONE,
-        NULL
-    );
-
-    if (create_result != MQTTCLIENT_SUCCESS)
-    {
-        fprintf(stderr, "MQTTClient_create failed: %d\n", create_result);
-        return 2;
-    }
-
-    unsigned int reconnect_delay_seconds = 1;
-    uint64_t last_telemetry_ms = 0;
-
-    for (;;)
-    {
-        if (!MQTTClient_isConnected(mqtt_client))
-        {
-            if (!connect_and_start_authentication())
-            {
-                sleep(reconnect_delay_seconds);
-
-                reconnect_delay_seconds *= 2;
-                if (reconnect_delay_seconds > 30)
-                {
-                    reconnect_delay_seconds = 30;
-                }
-
-                continue;
-            }
-
-            reconnect_delay_seconds = 1;
+    while (!stop_requested) {
+        if (!session_ready) {
+            session_outcome_t outcome = open_session();
+            if (outcome == SESSION_STOP) break;
+            if (outcome == SESSION_RETRY) { wait_before_reconnect(&reconnect_delay); continue; }
+            session_ready = true;
+            reconnect_delay = 1.0;
+            last_sent_value = -1;           /* re-send after every new session */
         }
 
-        char *topic_name = NULL;
-        int topic_length = 0;
-        MQTTClient_message *message = NULL;
-
-        int receive_result = MQTTClient_receive(
-            mqtt_client,
-            &topic_name,
-            &topic_length,
-            &message,
-            100
-        );
-
-        if (receive_result != MQTTCLIENT_SUCCESS)
-        {
-            clear_authenticated_session();
-            MQTTClient_disconnect(mqtt_client, 0);
+        if (!service_incoming(50) || !session_ready) {      /* 20 Hz input sampling */
+            fprintf(stderr, "MQTT disconnected\n");
+            session_ready = false;
+            if (MQTTClient_isConnected(mqtt_client)) MQTTClient_disconnect(mqtt_client, 0);
+            wait_before_reconnect(&reconnect_delay);
             continue;
         }
 
-        if (message != NULL && topic_name != NULL)
-        {
-            if (
-                strcmp(
-                    topic_name,
-                    configuration.auth_challenge_topic
-                ) == 0
-            )
-            {
-                authenticate_with_scadalgeria(
-                    message->payload,
-                    (size_t)message->payloadlen
-                );
-            }
-            else if (
-                authenticated
-                && strcmp(
-                    topic_name,
-                    configuration.commands_topic
-                ) == 0
-            )
-            {
-                handle_scadalgeria_command(
-                    message->payload,
-                    (size_t)message->payloadlen
-                );
-            }
-
-            MQTTClient_freeMessage(&message);
-            MQTTClient_free(topic_name);
-        }
-
-        uint64_t now_ms = current_unix_milliseconds();
-
-        if (
-            authenticated
-            && now_ms - last_telemetry_ms >= 1000ULL
-        )
-        {
-            publish_digital_input_telemetry();
-            last_telemetry_ms = now_ms;
-
-            /* Also obey the copied configuration telemetryPolicy in production. */
+        int value = read_digital_input();
+        uint64_t now_ms = monotonic_milliseconds();
+        if (value != last_sent_value || now_ms >= next_heartbeat_ms) pending = true;
+        if (pending && take_telemetry_token(now_ms) && publish_digital_input(value)) {
+            last_sent_value = value;
+            pending = false;
+            next_heartbeat_ms = now_ms + configuration.heartbeat_interval_ms;
         }
     }
+
+    if (MQTTClient_isConnected(mqtt_client)) MQTTClient_disconnect(mqtt_client, 1000);
+    MQTTClient_destroy(&mqtt_client);
+    release_digital_io();
+    remove_ca_file();
+    return stop_requested ? 0 : 1;
 }

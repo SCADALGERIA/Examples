@@ -4,186 +4,250 @@
  * Target stack used by the companion README:
  *   Arduino-ESP32 3.3.12
  *   ArduinoMqttClient 0.1.8
- *   MsgPack 0.4.2
+ *   ArduinoJson 7.4.3
  *
- * This is intentionally a readable single-file integration snippet. The
- * surrounding product firmware still owns Wi-Fi provisioning, OTA, watchdogs,
- * secure credential provisioning, and production device-health behavior.
+ * This single file demonstrates the complete device-side lifecycle of the
+ * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
+ * packet v2) on an ESP32:
  *
- * Demonstrated flow:
+ *   1. Load the copied firmware configuration (schema v3) from LittleFS and
+ *      the separately provisioned API-key secret from Preferences.
+ *   2. Wait for SNTP: TLS validation, sequence numbers and command expiry all
+ *      need a UTC clock.
+ *   3. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
+ *      copied CA and the broker hostname.
+ *   4. Authenticate with the CONNECT password (the API-key secret).
+ *   5. Subscribe to the exact commands topic at QoS 1.
+ *   6. Publish the digital input on change and as a heartbeat, within the
+ *      copied telemetry policy.
+ *   7. Receive a digital-output command, deduplicate and validate it, apply it,
+ *      and publish the command result.
+ *   8. Reconnect with exponential backoff and jitter.
  *
- *   GPIO4 -> "di.input1" telemetry
- *   SCADALGERIA platform -> "do.output1" command -> GPIO18
- *   command outcome -> encrypted CommandResultDto
+ * Hardware used by the snippet:
+ *
+ *   GPIO4  -> active-low digital input -> SCADALGERIA tag "di.input1"
+ *   GPIO18 -> digital output          <- SCADALGERIA tag "do.output1"
+ *
+ * This is a protocol + GPIO reference. The surrounding product firmware still
+ * owns Wi-Fi provisioning, OTA, watchdogs, secure credential provisioning,
+ * and production device-health behavior.
  */
+
 
 // ============================================================================
 // STEP 1 OF 9 — IMPORTS AND TARGET NOTES
+//
+//   Arduino-ESP32 core : WiFi, WiFiClientSecure (mbedTLS), LittleFS,
+//                        Preferences, SNTP (configTime), esp_timer, RNG
+//   ArduinoMqttClient  : MQTT 3.1.1 client (username/password, QoS 1)
+//   ArduinoJson        : reads the copied configuration once at startup
+//
+// MessagePack is written and read by the small, allocation-free codec in
+// STEP 6: the packets have fixed shapes, so no MessagePack library is needed.
 // ============================================================================
 
 #include <Arduino.h>
-#include <ArduinoMqttClient.h>
 #include <ArduinoJson.h>
+#include <ArduinoMqttClient.h>
 #include <LittleFS.h>
-#include <MsgPack.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 
-#include "mbedtls/gcm.h"
-#include "mbedtls/hkdf.h"
-#include "mbedtls/md.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <time.h>
+#include <ctime>
+#include <string_view>
 #include <sys/time.h>
-#include <vector>
 
-using Bytes = std::vector<std::uint8_t>;
-
-
-// ============================================================================
-// STEP 2 OF 9 — CONNECTION COPY JSON + API KEY SECRET
-// ============================================================================
-//
-// Store Connection → Copy firmware configuration → Copy JSON as
-// `/scadalgeria-connection.json` in LittleFS.
-// Store the API-key secret separately in Preferences namespace `scada_secret`,
-// key `api_key`. Never add the secret to the copied JSON.
-
-constexpr const char *CONNECTION_CONFIG_FILE = "/scadalgeria-connection.json";
-constexpr const char *INPUT_TAG_ADDRESS = "di.input1";
-constexpr const char *OUTPUT_TAG_ADDRESS = "do.output1";
-constexpr int INPUT_PIN = 4;
-constexpr int OUTPUT_PIN = 18;
-constexpr unsigned long TELEMETRY_INTERVAL_MS = 1000;
-constexpr unsigned long INITIAL_RECONNECT_DELAY_MS = 1000;
-constexpr unsigned long MAX_RECONNECT_DELAY_MS = 30000;
-
-char clientId[32]{};
-char mqttHost[256]{};
-std::uint16_t mqttPort = 0;
-char mqttUsername[384]{};
-char keyId[64]{};
-char apiToken[512]{};
-char authChallengeTopic[512]{};
-char authResponseTopic[512]{};
-char telemetryTopic[512]{};
-char commandsTopic[512]{};
-char commandResultTopic[512]{};
-
-static void CopyRequiredString(JsonObjectConst object, const char *name, char *destination, std::size_t capacity)
+// Configuration errors are permanent: log once and park instead of
+// rebooting in a loop. GPIO18 is already in its safe OFF state by then.
+[[noreturn]] static void StopForever(const char *reason)
 {
-    const char *value = object[name] | nullptr;
-    if (value == nullptr || *value == '\0' || strlen(value) + 1 > capacity) {
-        Serial.printf("Missing/invalid copied configuration field: %s\n", name);
-        abort();
+    Serial.printf("SCADALGERIA client stopped: %s\n", reason);
+    for (;;) {
+        delay(60000);
     }
-    strlcpy(destination, value, capacity);
 }
 
-static void CreateUniqueClientId()
+
+// ============================================================================
+// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+//
+//   Connections → your connection → Copy firmware configuration → Download JSON
+//   saves the non-secret "scadalgeria-firmware.json". Upload it to LittleFS
+//   as /scadalgeria-firmware.json:
+//
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.topics.telemetry / commands / commandResults
+//       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
+//                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
+//       tags[] = { address, dataType, direction [, sourceAddress] }
+//
+// The file contains the broker CA as PEM (~2 KB): the JSON document is parsed
+// once at startup (heap, then freed) and the CA is kept in a static buffer.
+//
+// The API-key secret is never in that file. It is the MQTT CONNECT password
+// and is read from Preferences namespace "scada_secret", string key "api_key".
+// ============================================================================
+
+constexpr const char *ConfigFilePath = "/scadalgeria-firmware.json";
+constexpr const char *ConfigSchema = "scadalgeria.direct-firmware.provisioning";
+constexpr int ConfigSchemaVersion = 3;
+
+constexpr std::string_view InputTagAddress = "di.input1";
+constexpr std::string_view OutputTagAddress = "do.output1";
+
+char mqttHost[256]{};
+std::uint16_t mqttPort = 0;
+char caCertificatePem[4096]{};   // WiFiClientSecure keeps a pointer: must stay alive
+char mqttUsername[384]{};
+char telemetryTopic[256]{};
+char commandsTopic[256]{};
+char resultsTopic[256]{};
+char apiKeySecret[512]{};
+char clientId[23]{};             // "scada-" + 16 hex + NUL
+
+std::uint32_t batchesPerSecond = 0;
+std::uint32_t burstCapacity = 0;
+std::uint64_t heartbeatIntervalMs = 0;
+
+template <std::size_t Capacity>
+static void CopyRequiredText(JsonObjectConst parent, const char *key, char (&destination)[Capacity])
 {
-    std::uint8_t random[8];
-    esp_fill_random(random, sizeof(random));
+    const char *value = parent[key] | static_cast<const char *>(nullptr);
+    if (value == nullptr || *value == '\0') {
+        Serial.printf("Copied configuration field '%s' is missing or empty\n", key);
+        StopForever("invalid configuration");
+    }
+    if (std::strlen(value) >= Capacity) {
+        Serial.printf("Copied configuration field '%s' is longer than this example allows\n", key);
+        StopForever("invalid configuration");
+    }
+    std::memcpy(destination, value, std::strlen(value) + 1);
+}
+
+static std::uint32_t RequirePositiveInt(JsonObjectConst parent, const char *key)
+{
+    JsonVariantConst value = parent[key];
+    if (!value.is<long>() || value.as<long>() <= 0 || value.as<long>() > 2147483647L) {
+        Serial.printf("Copied configuration field '%s' must be a positive integer\n", key);
+        StopForever("invalid configuration");
+    }
+    return static_cast<std::uint32_t>(value.as<long>());
+}
+
+static void RequireTag(JsonArrayConst tags, std::string_view address, const char *direction)
+{
+    int matches = 0;
+    bool shapeOk = false;
+    for (JsonObjectConst tag : tags) {
+        if (address == (tag["address"] | "")) {
+            ++matches;
+            shapeOk = std::strcmp(tag["dataType"] | "", "Boolean") == 0 &&
+                      std::strcmp(tag["direction"] | "", direction) == 0;
+        }
+    }
+    if (matches != 1 || !shapeOk) {
+        Serial.printf("Configuration must contain exactly one Boolean/%s tag '%.*s'\n",
+                      direction, static_cast<int>(address.size()), address.data());
+        StopForever("invalid configuration");
+    }
+}
+
+static void LoadConfiguration()
+{
+    if (!LittleFS.begin(false)) {
+        StopForever("cannot mount LittleFS");
+    }
+    File file = LittleFS.open(ConfigFilePath, "r");
+    if (!file) {
+        StopForever("missing /scadalgeria-firmware.json; download it from SCADALGERIA");
+    }
+
+    // Startup only: the document (incl. the ~2 KB CA PEM) is freed on return.
+    JsonDocument document;
+    const DeserializationError error = deserializeJson(document, file);
+    file.close();
+    if (error) {
+        Serial.printf("scadalgeria-firmware.json: %s\n", error.c_str());
+        StopForever("invalid configuration");
+    }
+
+    JsonObjectConst root = document.as<JsonObjectConst>();
+    if (std::strcmp(root["schema"] | "", ConfigSchema) != 0 || (root["schemaVersion"] | 0) != ConfigSchemaVersion) {
+        StopForever("unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+    }
+
+    JsonObjectConst broker = root["mqtt"];
+    JsonObjectConst topics = broker["topics"];
+    JsonObjectConst policy = root["telemetryPolicy"];
+    JsonArrayConst tags = root["tags"];
+    if (tags.isNull()) {
+        StopForever("copied configuration field 'tags' must be an array");
+    }
+
+    const std::uint32_t port = RequirePositiveInt(broker, "port");
+    if (port > 65535 || port == 1883) {
+        StopForever("the copied port is not an MQTTS port");
+    }
+    CopyRequiredText(broker, "caCertificatePem", caCertificatePem);
+    if (std::strstr(caCertificatePem, "-----BEGIN CERTIFICATE-----") == nullptr) {
+        StopForever("the copied CA certificate is missing");
+    }
+
+    RequireTag(tags, InputTagAddress, "Input");
+    RequireTag(tags, OutputTagAddress, "Output");
+
+    mqttPort = static_cast<std::uint16_t>(port);
+    CopyRequiredText(broker, "host", mqttHost);
+    CopyRequiredText(broker, "username", mqttUsername);
+    CopyRequiredText(topics, "telemetry", telemetryTopic);
+    CopyRequiredText(topics, "commands", commandsTopic);
+    CopyRequiredText(topics, "commandResults", resultsTopic);
+
+    batchesPerSecond = RequirePositiveInt(policy, "sustainedBatchesPerSecond");
+    burstCapacity = RequirePositiveInt(policy, "burstCapacity");
+    (void)RequirePositiveInt(policy, "maxOrdinaryFramesPerBatch");  // one frame per batch here
+    heartbeatIntervalMs = static_cast<std::uint64_t>(RequirePositiveInt(policy, "heartbeatTimeoutSeconds")) * 500U;
+}
+
+static void LoadApiKeySecret()
+{
+    Preferences secrets;
+    const bool opened = secrets.begin("scada_secret", true);
+    const std::size_t length = opened ? secrets.getString("api_key", apiKeySecret, sizeof(apiKeySecret)) : 0;
+    secrets.end();
+    if (length == 0 || apiKeySecret[0] == '\0') {
+        StopForever("missing required secret: Preferences scada_secret/api_key");
+    }
+}
+
+// One random ClientId per boot; reused for every reconnect of this boot.
+// esp_fill_random() is cryptographically strong while Wi-Fi is running.
+static void CreateClientId()
+{
     static constexpr char Hex[] = "0123456789abcdef";
-    memcpy(clientId, "scada-", 6);
-    for (std::size_t i = 0; i < sizeof(random); ++i) {
-        clientId[6 + i * 2] = Hex[(random[i] >> 4) & 0x0F];
-        clientId[7 + i * 2] = Hex[random[i] & 0x0F];
+    std::uint8_t randomBytes[8];
+    esp_fill_random(randomBytes, sizeof(randomBytes));
+    std::memcpy(clientId, "scada-", 6);
+    for (std::size_t i = 0; i < sizeof(randomBytes); ++i) {
+        clientId[6 + i * 2] = Hex[randomBytes[i] >> 4];
+        clientId[7 + i * 2] = Hex[randomBytes[i] & 0x0F];
     }
     clientId[22] = '\0';
 }
 
-static void ResolveClientTopic(const char *topicTemplate, char *destination, std::size_t capacity)
-{
-    const char *marker = strstr(topicTemplate, "{clientId}");
-    if (marker == nullptr || strstr(marker + 10, "{clientId}") != nullptr) abort();
-    const std::size_t prefix = static_cast<std::size_t>(marker - topicTemplate);
-    const int written = snprintf(destination, capacity, "%.*s%s%s", static_cast<int>(prefix), topicTemplate, clientId, marker + 10);
-    if (written < 0 || static_cast<std::size_t>(written) >= capacity) abort();
-}
-
-static void RequireBooleanTag(JsonArrayConst tags, const char *address, const char *direction)
-{
-    int matches = 0;
-    for (JsonObjectConst tag : tags) {
-        const char *tagAddress = tag["address"] | "";
-        if (strcmp(tagAddress, address) == 0) {
-            ++matches;
-            if (strcmp(tag["dataType"] | "", "Boolean") != 0 || strcmp(tag["direction"] | "", direction) != 0) abort();
-        }
-    }
-    if (matches != 1) abort();
-}
-
-static void LoadScadalgeriaProvisioning()
-{
-    if (!LittleFS.begin(true)) abort();
-    File file = LittleFS.open(CONNECTION_CONFIG_FILE, "r");
-    if (!file) abort();
-
-    JsonDocument document;
-    if (deserializeJson(document, file) != DeserializationError::Ok) abort();
-    file.close();
-
-    JsonObjectConst root = document.as<JsonObjectConst>();
-    if (strcmp(root["schema"] | "", "scadalgeria.direct-firmware.connection") != 0 || (root["schemaVersion"] | 0) != 1) abort();
-
-    JsonObjectConst connection = root["connection"];
-    JsonObjectConst identity = root["identity"];
-    JsonObjectConst mqtt = root["mqtt"];
-    JsonObjectConst broker = mqtt["broker"];
-    JsonObjectConst topics = mqtt["topics"];
-    JsonObjectConst qos = mqtt["qos"];
-    JsonObjectConst authentication = root["authentication"];
-    JsonObjectConst encryption = root["encryption"];
-    JsonObjectConst kdf = encryption["sessionKeyDerivation"];
-    JsonObjectConst secrets = root["secrets"];
-
-    if (!(connection["enabled"] | false)) abort();
-    if (strcmp(mqtt["protocol"] | "", "3.1.1") != 0 || !(mqtt["cleanSession"] | false)) abort();
-    if (strcmp(broker["transport"] | "", "tcp") != 0) abort();
-    if (strcmp(mqtt["clientIdRequirement"] | "", "unique-per-active-session") != 0) abort();
-    if ((qos["telemetry"] | 0) != 1 || (qos["commands"] | 0) != 1 || (qos["commandResults"] | 0) != 1) abort();
-    if (strcmp(authentication["scheme"] | "", "HMAC-SHA256") != 0 || strcmp(encryption["scheme"] | "", "AES-256-GCM") != 0) abort();
-    if (strcmp(kdf["algorithm"] | "", "HKDF-SHA256") != 0 || strcmp(kdf["info"] | "", "SCADA-ENC-v1") != 0) abort();
-    if (secrets["apiKeySecretIncluded"] | true) abort();
-
-    RequireBooleanTag(root["tags"].as<JsonArrayConst>(), INPUT_TAG_ADDRESS, "Input");
-    RequireBooleanTag(root["tags"].as<JsonArrayConst>(), OUTPUT_TAG_ADDRESS, "Output");
-    CreateUniqueClientId();
-
-    CopyRequiredString(broker, "host", mqttHost, sizeof(mqttHost));
-    mqttPort = broker["port"] | 0;
-    CopyRequiredString(mqtt, "username", mqttUsername, sizeof(mqttUsername));
-    CopyRequiredString(identity, "keyId", keyId, sizeof(keyId));
-
-    char challengeTemplate[512]{};
-    char responseTemplate[512]{};
-    CopyRequiredString(topics, "authenticationChallenge", challengeTemplate, sizeof(challengeTemplate));
-    CopyRequiredString(topics, "authenticationResponse", responseTemplate, sizeof(responseTemplate));
-    ResolveClientTopic(challengeTemplate, authChallengeTopic, sizeof(authChallengeTopic));
-    ResolveClientTopic(responseTemplate, authResponseTopic, sizeof(authResponseTopic));
-    CopyRequiredString(topics, "telemetry", telemetryTopic, sizeof(telemetryTopic));
-    CopyRequiredString(topics, "commands", commandsTopic, sizeof(commandsTopic));
-    CopyRequiredString(topics, "commandResults", commandResultTopic, sizeof(commandResultTopic));
-
-    Preferences secretsStore;
-    if (!secretsStore.begin("scada_secret", true)) abort();
-    String secret = secretsStore.getString("api_key", "");
-    secretsStore.end();
-    if (secret.isEmpty() || secret.length() + 1 > sizeof(apiToken)) abort();
-    strlcpy(apiToken, secret.c_str(), sizeof(apiToken));
-}
-
 
 // ============================================================================
-//
 // STEP 3 OF 9 — LOCAL DIGITAL I/O
-// ============================================================================
 //
 // Example wiring:
 //   GPIO4  -> dry contact / push-button to GND. INPUT_PULLUP makes it active-low.
@@ -191,19 +255,23 @@ static void LoadScadalgeriaProvisioning()
 //
 // Never drive industrial field voltage, relay coils, motors, or contactors
 // directly from ESP32 GPIO.
+// ============================================================================
+
+constexpr int InputPin = 4;
+constexpr int OutputPin = 18;
 
 static void InitializeDigitalIo()
 {
-    pinMode(INPUT_PIN, INPUT_PULLUP);
-    pinMode(OUTPUT_PIN, OUTPUT);
+    pinMode(InputPin, INPUT_PULLUP);
+    pinMode(OutputPin, OUTPUT);
 
     // Safe initial state for the example.
-    digitalWrite(OUTPUT_PIN, LOW);
+    digitalWrite(OutputPin, LOW);
 }
 
 static int ReadDigitalInput()
 {
-    return digitalRead(INPUT_PIN) == LOW ? 1 : 0;
+    return digitalRead(InputPin) == LOW ? 1 : 0;
 }
 
 static bool WriteDigitalOutput(int value)
@@ -211,882 +279,848 @@ static bool WriteDigitalOutput(int value)
     if (value != 0 && value != 1) {
         return false;
     }
-
-    digitalWrite(OUTPUT_PIN, value == 1 ? HIGH : LOW);
+    digitalWrite(OutputPin, value == 1 ? HIGH : LOW);
     return true;
 }
 
 
 // ============================================================================
-// STEP 4 OF 9 — DURABLE DEVICE STATE
-// ============================================================================
+// STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded)
 //
-// Device->platform Seq must survive MQTT reconnects and ESP32 reboots.
-// Persist it before using a new logical message.
+// Sequence must keep increasing for the life of the device: the platform
+// discards a Sequence it has already seen. With the
+// SNTP-synchronized clock this needs no flash writes:
 //
-// We also persist the final *inner* command result by command Id. If MQTT or
-// the command pipeline redelivers the same Id, we return the stored result
-// instead of operating GPIO18 a second time.
-
-constexpr std::size_t COMMAND_CACHE_CAPACITY = 12;
-constexpr std::size_t COMMAND_RESULT_MAX_BYTES = 384;
-constexpr std::size_t COMMAND_ID_MAX_BYTES = 80;
-
-struct CommandCacheEntry {
-    char commandId[COMMAND_ID_MAX_BYTES + 1]{};
-    std::uint16_t payloadLength{};
-    std::array<std::uint8_t, COMMAND_RESULT_MAX_BYTES> payload{};
-};
-
-Preferences statePreferences;
-std::array<CommandCacheEntry, COMMAND_CACHE_CAPACITY> commandCache{};
-std::size_t commandCacheCount = 0;
-
-static void LoadDurableState()
-{
-    if (!statePreferences.begin("scada", false)) {
-        abort();
-    }
-
-    std::size_t cacheBytes = statePreferences.getBytesLength("results");
-
-    if (cacheBytes == 0) {
-        commandCacheCount = 0;
-        return;
-    }
-
-    if (cacheBytes > sizeof(commandCache) ||
-        cacheBytes % sizeof(CommandCacheEntry) != 0) {
-        Serial.println("Persisted command-result cache is malformed");
-        abort();
-    }
-
-    statePreferences.getBytes(
-        "results",
-        commandCache.data(),
-        cacheBytes);
-
-    commandCacheCount = cacheBytes / sizeof(CommandCacheEntry);
-}
-
-static std::uint64_t ReserveNextOutgoingSequence()
-{
-    std::uint64_t nextSequence =
-        statePreferences.getULong64("seq", 0) + 1;
-
-    // Preferences::putULong64 returns the number of bytes written.
-    if (statePreferences.putULong64("seq", nextSequence) != sizeof(nextSequence)) {
-        abort();
-    }
-
-    return nextSequence;
-}
-
-static Bytes FindCachedCommandResult(const String &commandId)
-{
-    for (std::size_t index = 0; index < commandCacheCount; ++index) {
-        if (commandId.equals(commandCache[index].commandId)) {
-            return Bytes(
-                commandCache[index].payload.begin(),
-                commandCache[index].payload.begin() +
-                    commandCache[index].payloadLength);
-        }
-    }
-
-    return {};
-}
-
-static void PersistCommandResult(
-    const String &commandId,
-    const Bytes &payload)
-{
-    if (commandId.length() > COMMAND_ID_MAX_BYTES ||
-        payload.size() > COMMAND_RESULT_MAX_BYTES) {
-        abort();
-    }
-
-    if (commandCacheCount == commandCache.size()) {
-        std::move(
-            commandCache.begin() + 1,
-            commandCache.end(),
-            commandCache.begin());
-
-        --commandCacheCount;
-    }
-
-    auto &entry = commandCache[commandCacheCount++];
-    entry = {};
-
-    std::memcpy(entry.commandId, commandId.c_str(), commandId.length());
-    entry.payloadLength = static_cast<std::uint16_t>(payload.size());
-    std::copy(payload.begin(), payload.end(), entry.payload.begin());
-
-    std::size_t bytesToPersist = commandCacheCount * sizeof(CommandCacheEntry);
-
-    if (statePreferences.putBytes(
-            "results",
-            commandCache.data(),
-            bytesToPersist) != bytesToPersist) {
-        abort();
-    }
-}
-
-
-// ============================================================================
-// STEP 5 OF 9 — AUTHENTICATION CRYPTOGRAPHY AND SESSION STATE
+//     seq = max(lastSeq + 1, currentUnixMs)
+//
+// The command-result cache answers QoS-1 redelivery without actuating twice:
+// 64 fixed entries in a ring (oldest overwritten first) plus a 128-slot
+// open-addressing index (linear probing, backward-shift delete), so lookup,
+// insert and eviction are O(1) and nothing is allocated after boot.
+// It lives in RAM: fine for this idempotent set-state output. A
+// non-idempotent actuator needs a durable command journal.
+//
+// Everything runs in loop() (ArduinoMqttClient callbacks fire inside
+// poll()), so no locking is needed.
 // ============================================================================
 
-WiFiClient networkClient;
-MqttClient mqtt(networkClient);
-
-std::array<std::uint8_t, 32> sessionKey{};
-bool authenticated = false;
-
-static void ClearApplicationSession()
-{
-    sessionKey.fill(0);
-    authenticated = false;
-}
-
-static std::uint64_t CurrentUnixTimeMs()
+static std::uint64_t CurrentUnixMs()
 {
     timeval now{};
     gettimeofday(&now, nullptr);
-
-    return static_cast<std::uint64_t>(now.tv_sec) * 1000ULL +
-           static_cast<std::uint64_t>(now.tv_usec) / 1000ULL;
+    return static_cast<std::uint64_t>(now.tv_sec) * 1000ULL + static_cast<std::uint64_t>(now.tv_usec) / 1000ULL;
 }
 
-static void EncodeUint64BigEndian(std::uint8_t *destination, std::uint64_t value)
+static std::uint64_t MonotonicMs()
 {
-    for (int index = 7; index >= 0; --index) {
-        destination[index] = static_cast<std::uint8_t>(value);
-        value >>= 8;
-    }
+    return static_cast<std::uint64_t>(esp_timer_get_time() / 1000);  // no 49-day millis() wrap
 }
 
-static bool ComputeAuthenticationProof(
-    const Bytes &serverNonce,
-    const std::array<std::uint8_t, 16> &clientNonce,
-    std::array<std::uint8_t, 32> &proof)
+static std::uint64_t lastSequence = 0;
+
+static std::uint64_t NextSequence(std::uint64_t nowUnixMs)
 {
-    if (serverNonce.size() != 16) {
-        return false;
-    }
-
-    Bytes message;
-    message.reserve(32 + std::strlen(clientId));
-
-    message.insert(message.end(), serverNonce.begin(), serverNonce.end());
-    message.insert(message.end(), clientNonce.begin(), clientNonce.end());
-    message.insert(
-        message.end(),
-        clientId,
-        clientId + std::strlen(clientId));
-
-    const mbedtls_md_info_t *sha256 =
-        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-
-    return mbedtls_md_hmac(
-               sha256,
-               reinterpret_cast<const std::uint8_t *>(apiToken),
-               std::strlen(apiToken),
-               message.data(),
-               message.size(),
-               proof.data()) == 0;
+    lastSequence = std::max(lastSequence + 1, nowUnixMs);
+    return lastSequence;
 }
 
-static bool DeriveSessionKey(
-    const Bytes &serverNonce,
-    const std::array<std::uint8_t, 16> &clientNonce,
-    std::array<std::uint8_t, 32> &derivedKey)
-{
-    if (serverNonce.size() != 16) {
-        return false;
+constexpr std::size_t CommandIdMaxBytes = 128;
+constexpr std::size_t ErrorMessageMaxBytes = 96;  // protocol limit is 256; ours are shorter
+
+struct CachedResult {
+    bool inUse = false;
+    bool success = false;
+    std::uint8_t appliedValue = 0;
+    std::uint8_t idLength = 0;
+    std::uint32_t hash = 0;
+    char id[CommandIdMaxBytes]{};
+    char error[ErrorMessageMaxBytes + 1]{};
+
+    std::string_view Id() const { return { id, idLength }; }
+};
+
+class CommandResultCache {
+public:
+    static constexpr std::uint32_t Capacity = 64;
+    static constexpr std::uint32_t IndexSlots = 128;  // power of two, 2 x capacity
+    static constexpr std::uint32_t Mask = IndexSlots - 1;
+
+    const CachedResult *Find(std::string_view id) const
+    {
+        const std::uint32_t hash = Hash(id);
+        for (std::uint32_t slot = hash & Mask; index_[slot] != 0; slot = (slot + 1) & Mask) {
+            const CachedResult &entry = entries_[index_[slot] - 1];
+            if (entry.hash == hash && entry.Id() == id) {
+                return &entry;
+            }
+        }
+        return nullptr;
     }
 
-    std::array<std::uint8_t, 32> salt{};
-    std::copy(serverNonce.begin(), serverNonce.end(), salt.begin());
-    std::copy(clientNonce.begin(), clientNonce.end(), salt.begin() + 16);
+    const CachedResult &Store(std::string_view id, bool success, int appliedValue, const char *error)
+    {
+        const std::uint32_t entryNumber = oldest_;
+        oldest_ = (oldest_ + 1) % Capacity;
 
-    static constexpr std::uint8_t HkdfInfo[] = "SCADA-ENC-v1";
+        CachedResult &entry = entries_[entryNumber];
+        if (entry.inUse) {
+            RemoveFromIndex(entryNumber);  // evict the oldest result
+        }
 
-    const mbedtls_md_info_t *sha256 =
-        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+        entry.inUse = true;
+        entry.success = success;
+        entry.appliedValue = static_cast<std::uint8_t>(appliedValue);
+        entry.idLength = static_cast<std::uint8_t>(id.size());
+        entry.hash = Hash(id);
+        std::memcpy(entry.id, id.data(), id.size());
+        std::snprintf(entry.error, sizeof(entry.error), "%s", error != nullptr ? error : "");
 
-    return mbedtls_hkdf(
-               sha256,
-               salt.data(),
-               salt.size(),
-               reinterpret_cast<const std::uint8_t *>(apiToken),
-               std::strlen(apiToken),
-               HkdfInfo,
-               sizeof(HkdfInfo) - 1,
-               derivedKey.data(),
-               derivedKey.size()) == 0;
+        std::uint32_t slot = entry.hash & Mask;
+        while (index_[slot] != 0) {
+            slot = (slot + 1) & Mask;
+        }
+        index_[slot] = static_cast<std::uint8_t>(entryNumber + 1);
+        return entry;
+    }
+
+private:
+    static std::uint32_t Hash(std::string_view id)
+    {
+        std::uint32_t hash = 2166136261U;  // FNV-1a, 32-bit
+        for (const char c : id) {
+            hash = (hash ^ static_cast<std::uint8_t>(c)) * 16777619U;
+        }
+        return hash;
+    }
+
+    void RemoveFromIndex(std::uint32_t entryNumber)
+    {
+        std::uint32_t hole = entries_[entryNumber].hash & Mask;
+        while (index_[hole] != entryNumber + 1) {
+            hole = (hole + 1) & Mask;
+        }
+
+        // Backward-shift delete keeps every probe chain intact without tombstones.
+        for (std::uint32_t next = (hole + 1) & Mask; index_[next] != 0; next = (next + 1) & Mask) {
+            const std::uint32_t home = entries_[index_[next] - 1].hash & Mask;
+            if (((next - home) & Mask) >= ((next - hole) & Mask)) {
+                index_[hole] = index_[next];
+                hole = next;
+            }
+        }
+        index_[hole] = 0;
+    }
+
+    std::array<CachedResult, Capacity> entries_{};
+    std::array<std::uint8_t, IndexSlots> index_{};  // 0 = empty, else entry + 1
+    std::uint32_t oldest_ = 0;                      // next ring entry to overwrite
+};
+
+static CommandResultCache resultCache;
+
+
+// ============================================================================
+// STEP 5 OF 9 — TLS + MQTT 3.1.1 SESSION SETTINGS
+//
+//   MQTT 3.1.1 (ArduinoMqttClient always sends protocol level 4),
+//   CleanSession=true, keep-alive 60 s
+//   TLS trusting only the copied CA (setCACert, from memory); WiFiClientSecure
+//   then requires a valid chain and checks the certificate against mqttHost
+//   username = copied mqtt.username, password = API-key secret
+//
+// Arduino-ESP32 3.x uses mbedTLS 3.x, which has no TLS 1.0/1.1: the floor is
+// TLS 1.2. There is no plaintext fallback and no setInsecure().
+// ============================================================================
+
+WiFiClientSecure networkClient;
+MqttClient mqtt(networkClient);
+
+static bool sessionReady = false;   // true after the commands SUBACK grants QoS 1
+
+static void ConfigureTlsAndMqtt()
+{
+    networkClient.setCACert(caCertificatePem);
+
+    mqtt.setId(clientId);
+    mqtt.setUsernamePassword(mqttUsername, apiKeySecret);
+    mqtt.setCleanSession(true);
+    mqtt.setKeepAliveInterval(60UL * 1000UL);
+    mqtt.setConnectionTimeout(10UL * 1000UL);
 }
 
 
 // ============================================================================
-// STEP 6 OF 9 — MESSAGEPACK DTOs AND AES-256-GCM ENVELOPE
+// STEP 6 OF 9 — MESSAGEPACK PACKET v2 CODEC
+//
+//   Packet        = [ 2, Sequence:uint64, TransmitTimestampUnixMs:uint64, Body ]
+//   TagFrameBatch = [ Frames, TraceId|nil, 1 ]
+//   TagFrame      = [ Address, ValNum|nil, ValStr|nil, TsUnixMs, Quality ]
+//   Command       = [ Id, TagAddress, Value, Timestamp(ext -1), Expiry,
+//                     LeasedUntil|nil, TraceId|nil, RequiresConfirmation,
+//                     Confirmed, 2 ]
+//   CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]
+//
+// Body is a nested native MessagePack value, never a byte string. The writer
+// fills caller-owned static buffers; the reader walks the received bytes in
+// place. Neither allocates. ValNum is always float64 (0xcb).
 // ============================================================================
 
-static Bytes CopyPackerBytes(const MsgPack::Packer &packer)
-{
-    return Bytes(packer.data(), packer.data() + packer.size());
-}
+constexpr std::uint64_t PacketVersion = 2;
+constexpr std::size_t MaxPacketBytes = 1048576;
+constexpr std::uint64_t QualityGood = 192;
 
-static bool EncryptAesGcm(
-    const Bytes &plaintext,
-    const std::array<std::uint8_t, 12> &nonce,
-    const std::array<std::uint8_t, 16> &aad,
-    Bytes &ciphertext,
-    std::array<std::uint8_t, 16> &tag)
-{
-    ciphertext.resize(plaintext.size());
+class MessagePackWriter {
+public:
+    template <std::size_t N>
+    explicit MessagePackWriter(std::array<std::uint8_t, N> &buffer) : data_(buffer.data()), capacity_(N) {}
 
-    mbedtls_gcm_context context;
-    mbedtls_gcm_init(&context);
-
-    int result = mbedtls_gcm_setkey(
-        &context,
-        MBEDTLS_CIPHER_ID_AES,
-        sessionKey.data(),
-        256);
-
-    if (result == 0) {
-        result = mbedtls_gcm_crypt_and_tag(
-            &context,
-            MBEDTLS_GCM_ENCRYPT,
-            plaintext.size(),
-            nonce.data(),
-            nonce.size(),
-            aad.data(),
-            aad.size(),
-            plaintext.data(),
-            ciphertext.data(),
-            tag.size(),
-            tag.data());
+    // Writes "[2, seq, tsMs," — the caller appends exactly one Body value.
+    void BeginPacket()
+    {
+        const std::uint64_t now = CurrentUnixMs();
+        Array(4);
+        Uint(PacketVersion);
+        Uint(NextSequence(now));
+        Uint(now);
     }
 
-    mbedtls_gcm_free(&context);
-    return result == 0;
-}
+    void Nil() { Tagged(0xc0, 0, 0); }
+    void Bool(bool value) { Tagged(value ? 0xc3 : 0xc2, 0, 0); }
 
-static bool DecryptAesGcm(
-    const Bytes &ciphertext,
-    const Bytes &nonce,
-    const Bytes &tag,
-    const std::array<std::uint8_t, 16> &aad,
-    Bytes &plaintext)
-{
-    if (nonce.size() != 12 || tag.size() != 16) {
-        return false;
+    void Array(std::uint32_t count)
+    {
+        if (count < 16) Tagged(static_cast<std::uint8_t>(0x90 | count), 0, 0);
+        else            Tagged(0xdc, count, 2);  // our arrays are tiny
     }
 
-    plaintext.resize(ciphertext.size());
-
-    mbedtls_gcm_context context;
-    mbedtls_gcm_init(&context);
-
-    int result = mbedtls_gcm_setkey(
-        &context,
-        MBEDTLS_CIPHER_ID_AES,
-        sessionKey.data(),
-        256);
-
-    if (result == 0) {
-        result = mbedtls_gcm_auth_decrypt(
-            &context,
-            ciphertext.size(),
-            nonce.data(),
-            nonce.size(),
-            aad.data(),
-            aad.size(),
-            tag.data(),
-            tag.size(),
-            ciphertext.data(),
-            plaintext.data());
+    void Uint(std::uint64_t value)
+    {
+        if (value < 128)              Tagged(static_cast<std::uint8_t>(value), 0, 0);
+        else if (value <= 0xff)       Tagged(0xcc, value, 1);
+        else if (value <= 0xffff)     Tagged(0xcd, value, 2);
+        else if (value <= 0xffffffff) Tagged(0xce, value, 4);
+        else                          Tagged(0xcf, value, 8);
     }
 
-    mbedtls_gcm_free(&context);
-    return result == 0;
-}
-
-static std::array<std::uint8_t, 16> BuildAad(
-    std::uint64_t sequence,
-    std::uint64_t timestampMs)
-{
-    std::array<std::uint8_t, 16> aad{};
-    EncodeUint64BigEndian(aad.data(), sequence);
-    EncodeUint64BigEndian(aad.data() + 8, timestampMs);
-    return aad;
-}
-
-static Bytes BuildAuthResponse(
-    const std::array<std::uint8_t, 16> &clientNonce,
-    const std::array<std::uint8_t, 32> &proof)
-{
-    MsgPack::Packer packer;
-
-    // MqttAuthResponseDto = [ ClientNonce, Auth ]
-    packer.packArraySize(2);
-    packer.pack(clientNonce.data(), clientNonce.size());
-    packer.pack(proof.data(), proof.size());
-
-    return CopyPackerBytes(packer);
-}
-
-static Bytes BuildTelemetry(int inputValue)
-{
-    MsgPack::Packer packer;
-
-    // TagFrameBatchDto = [ Frames, TraceId|null, SchemaVersion=1 ]
-    packer.packArraySize(3);
-
-    packer.packArraySize(1);
-
-    // TagFrameDto = [ Address, ValNum, ValStr, TsUnixMs, Quality ]
-    packer.packArraySize(5);
-    packer.pack(INPUT_TAG_ADDRESS);
-    packer.pack(static_cast<double>(inputValue));
-    packer.pack(nullptr);
-    packer.pack(static_cast<std::int64_t>(0));
-    packer.pack(192);
-
-    packer.pack(nullptr);
-    packer.pack(1);
-
-    return CopyPackerBytes(packer);
-}
-
-static Bytes BuildCommandResult(
-    const String &commandId,
-    bool success,
-    const String &error,
-    int appliedValue)
-{
-    MsgPack::Packer packer;
-
-    // CommandResultDto = [ CommandId, Success, Error, Data, SchemaVersion=1 ]
-    packer.packArraySize(5);
-    packer.pack(commandId.c_str());
-    packer.pack(success);
-
-    if (error.length() > 0) {
-        packer.pack(error.c_str());
-    } else {
-        packer.pack(nullptr);
+    void Float64(double value)
+    {
+        std::uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        Tagged(0xcb, bits, 8);
     }
 
-    if (success) {
-        String data = String("{\"appliedValue\":") + appliedValue + "}";
-        packer.pack(data.c_str());
-    } else {
-        packer.pack(nullptr);
+    void Str(std::string_view text)
+    {
+        if (text.size() < 32)          Tagged(static_cast<std::uint8_t>(0xa0 | text.size()), 0, 0);
+        else if (text.size() <= 0xff)  Tagged(0xd9, text.size(), 1);
+        else                           Tagged(0xda, text.size(), 2);
+        Put(text.data(), text.size());
     }
 
-    packer.pack(1);
-    return CopyPackerBytes(packer);
-}
+    // 0 when the buffer was too small.
+    std::size_t Length() const { return overflow_ ? 0 : length_; }
 
-static Bytes EncryptEnvelope(const Bytes &innerPayload)
-{
-    std::uint64_t sequence = ReserveNextOutgoingSequence();
-    std::uint64_t timestampMs = CurrentUnixTimeMs();
-
-    std::array<std::uint8_t, 12> nonce{};
-    esp_fill_random(nonce.data(), nonce.size());
-
-    auto aad = BuildAad(sequence, timestampMs);
-
-    Bytes ciphertext;
-    std::array<std::uint8_t, 16> tag{};
-
-    if (!EncryptAesGcm(innerPayload, nonce, aad, ciphertext, tag)) {
-        abort();
+private:
+    void Put(const void *bytes, std::size_t count)
+    {
+        if (overflow_ || capacity_ - length_ < count) {
+            overflow_ = true;
+            return;
+        }
+        std::memcpy(data_ + length_, bytes, count);
+        length_ += count;
     }
 
-    MsgPack::Packer packer;
-
-    packer.packArraySize(6);
-    packer.pack(keyId);
-    packer.pack(nonce.data(), nonce.size());
-    packer.pack(ciphertext);
-    packer.pack(tag.data(), tag.size());
-    packer.pack(sequence);
-    packer.pack(timestampMs);
-
-    return CopyPackerBytes(packer);
-}
-
-static void SkipOneMessagePackValue(MsgPack::Unpacker &unpacker)
-{
-    // CommandDto contains Timestamp, nullable fields, and a dynamically typed
-    // Value. The example only needs selected fields, so this helper advances
-    // over one arbitrary MessagePack value without pretending it has a type.
-
-    if (unpacker.isTimestamp()) {
-        (void)unpacker.unpackTimestamp();
-        return;
+    void Tagged(std::uint8_t tag, std::uint64_t value, int valueBytes)
+    {
+        std::uint8_t bytes[9];
+        bytes[0] = tag;
+        for (int i = 0; i < valueBytes; ++i) {
+            bytes[valueBytes - i] = static_cast<std::uint8_t>(value >> (8 * i));  // big-endian
+        }
+        Put(bytes, static_cast<std::size_t>(valueBytes) + 1);
     }
 
-    switch (unpacker.getType()) {
-        case MsgPack::Type::NIL:
-            (void)unpacker.unpackNil();
-            return;
+    std::uint8_t *data_;
+    std::size_t capacity_;
+    std::size_t length_ = 0;
+    bool overflow_ = false;
+};
 
-        case MsgPack::Type::BOOL:
-            (void)unpacker.unpackBool();
-            return;
+struct MessagePackValue {
+    enum class Kind { Nil, Bool, Int, Float, Str, Bin, Array, Map, Ext };
 
-        case MsgPack::Type::UINT7:
-        case MsgPack::Type::UINT8:
-        case MsgPack::Type::UINT16:
-        case MsgPack::Type::UINT32:
-        case MsgPack::Type::UINT64:
-            (void)unpacker.unpackUInt<std::uint64_t>();
-            return;
+    Kind kind = Kind::Nil;
+    bool boolean = false;
+    bool aboveInt64 = false;   // Int: uint64 value larger than INT64_MAX
+    std::int64_t integer = 0;  // Int
+    double real = 0;           // Float
+    std::string_view text;     // Str
+    std::uint32_t length = 0;  // Bin length, Array / Map item count
 
-        case MsgPack::Type::INT5:
-        case MsgPack::Type::INT8:
-        case MsgPack::Type::INT16:
-        case MsgPack::Type::INT32:
-        case MsgPack::Type::INT64:
-            (void)unpacker.unpackInt<std::int64_t>();
-            return;
+    bool IsPositiveInt() const { return kind == Kind::Int && (aboveInt64 || integer > 0); }
+};
 
-        case MsgPack::Type::FLOAT32:
-        case MsgPack::Type::FLOAT64:
-            (void)unpacker.unpackFloat<double>();
-            return;
+class MessagePackReader {
+public:
+    MessagePackReader(const std::uint8_t *data, std::size_t length) : data_(data), length_(length) {}
 
-        case MsgPack::Type::STR5:
-        case MsgPack::Type::STR8:
-        case MsgPack::Type::STR16:
-        case MsgPack::Type::STR32:
-            (void)unpacker.unpackString();
-            return;
+    std::size_t Position() const { return position_; }
 
-        case MsgPack::Type::BIN8:
-        case MsgPack::Type::BIN16:
-        case MsgPack::Type::BIN32:
-            (void)unpacker.unpackBinary<std::uint8_t>();
-            return;
+    // Reads one value. Strings, binaries and extensions are consumed whole;
+    // for arrays and maps only the header is consumed (length = item count).
+    bool ReadHeader(MessagePackValue &value)
+    {
+        using Kind = MessagePackValue::Kind;
+        std::uint64_t tag = 0, raw = 0;
+        if (!Take(1, tag)) {
+            return false;
+        }
+        value = MessagePackValue{};
+        value.kind = Kind::Int;
 
-        case MsgPack::Type::ARRAY4:
-        case MsgPack::Type::ARRAY16:
-        case MsgPack::Type::ARRAY32: {
-            std::size_t count = unpacker.unpackArraySize();
-            while (count-- > 0) {
-                SkipOneMessagePackValue(unpacker);
+        if (tag <= 0x7f) { value.integer = static_cast<std::int64_t>(tag); return true; }
+        if (tag >= 0xe0) { value.integer = static_cast<std::int64_t>(tag) - 256; return true; }
+        if ((tag & 0xf0) == 0x90) { value.kind = Kind::Array; value.length = tag & 0x0f; return true; }
+        if ((tag & 0xf0) == 0x80) { value.kind = Kind::Map; value.length = tag & 0x0f; return true; }
+        if ((tag & 0xe0) == 0xa0) { return ReadString(tag & 0x1f, value); }
+
+        switch (tag) {
+            case 0xc0: value.kind = Kind::Nil; return true;
+            case 0xc2: case 0xc3: value.kind = Kind::Bool; value.boolean = (tag == 0xc3); return true;
+            case 0xcc: case 0xcd: case 0xce: case 0xcf:
+                if (!Take(std::size_t{1} << (tag - 0xcc), raw)) return false;
+                value.aboveInt64 = raw > static_cast<std::uint64_t>(INT64_MAX);
+                value.integer = static_cast<std::int64_t>(raw & static_cast<std::uint64_t>(INT64_MAX));
+                return true;
+            case 0xd0: case 0xd1: case 0xd2: case 0xd3: {
+                const std::size_t bytes = std::size_t{1} << (tag - 0xd0);
+                if (!Take(bytes, raw)) return false;
+                if (bytes < 8 && (raw >> (bytes * 8 - 1)) != 0) {
+                    raw |= ~0ULL << (bytes * 8);  // sign-extend
+                }
+                value.integer = static_cast<std::int64_t>(raw);
+                return true;
             }
-            return;
-        }
-
-        case MsgPack::Type::MAP4:
-        case MsgPack::Type::MAP16:
-        case MsgPack::Type::MAP32: {
-            std::size_t values = unpacker.unpackMapSize() * 2;
-            while (values-- > 0) {
-                SkipOneMessagePackValue(unpacker);
+            case 0xca: {
+                if (!Take(4, raw)) return false;
+                const auto bits = static_cast<std::uint32_t>(raw);
+                float single;
+                std::memcpy(&single, &bits, sizeof(single));
+                value.kind = Kind::Float;
+                value.real = single;
+                return true;
             }
-            return;
-        }
-
-        default: {
-            MsgPack::object::ext extension;
-            unpacker.unpack(extension);
-            return;
+            case 0xcb:
+                if (!Take(8, raw)) return false;
+                value.kind = Kind::Float;
+                std::memcpy(&value.real, &raw, sizeof(value.real));
+                return true;
+            case 0xd9: case 0xda: case 0xdb:
+                if (!Take(std::size_t{1} << (tag - 0xd9), raw)) return false;
+                return ReadString(raw, value);
+            case 0xc4: case 0xc5: case 0xc6:
+                if (!Take(std::size_t{1} << (tag - 0xc4), raw)) return false;
+                value.kind = Kind::Bin;
+                value.length = static_cast<std::uint32_t>(raw);
+                return Skip(raw);
+            case 0xdc: case 0xdd:
+                if (!Take(tag == 0xdc ? 2 : 4, raw)) return false;
+                value.kind = Kind::Array;
+                value.length = static_cast<std::uint32_t>(raw);
+                return true;
+            case 0xde: case 0xdf:
+                if (!Take(tag == 0xde ? 2 : 4, raw)) return false;
+                value.kind = Kind::Map;
+                value.length = static_cast<std::uint32_t>(raw);
+                return true;
+            // Extensions, e.g. the Command Timestamp (type -1: fixext4, fixext8,
+            // or ext8 with length 12). The payload is skipped; it is not used.
+            case 0xd4: case 0xd5: case 0xd6: case 0xd7: case 0xd8:
+                value.kind = Kind::Ext;
+                return Skip(1 + (std::uint64_t{1} << (tag - 0xd4)));
+            case 0xc7: case 0xc8: case 0xc9:
+                if (!Take(std::size_t{1} << (tag - 0xc7), raw)) return false;
+                value.kind = Kind::Ext;
+                return Skip(1 + raw);
+            default:
+                return false;  // 0xc1 is never used
         }
     }
-}
 
-static bool ReadOutputBit(MsgPack::Unpacker &unpacker, int &outputValue)
-{
-    auto type = unpacker.getType();
-
-    if (type == MsgPack::Type::BOOL) {
-        outputValue = unpacker.unpackBool() ? 1 : 0;
+    // Reads one complete value (containers are skipped and reported by kind).
+    bool ReadValue(MessagePackValue &value)
+    {
+        if (!ReadHeader(value)) {
+            return false;
+        }
+        if (value.kind == MessagePackValue::Kind::Array) return SkipItems(value.length);
+        if (value.kind == MessagePackValue::Kind::Map) return SkipItems(2ULL * value.length);
         return true;
     }
 
-    if (type == MsgPack::Type::FLOAT32 || type == MsgPack::Type::FLOAT64) {
-        double value = unpacker.unpackFloat<double>();
-
-        if (value == 0.0 || value == 1.0) {
-            outputValue = static_cast<int>(value);
-            return true;
-        }
-
-        return false;
-    }
-
-    switch (type) {
-        case MsgPack::Type::UINT7:
-        case MsgPack::Type::UINT8:
-        case MsgPack::Type::UINT16:
-        case MsgPack::Type::UINT32:
-        case MsgPack::Type::UINT64:
-        case MsgPack::Type::INT5:
-        case MsgPack::Type::INT8:
-        case MsgPack::Type::INT16:
-        case MsgPack::Type::INT32:
-        case MsgPack::Type::INT64: {
-            std::int64_t value = unpacker.unpackInt<std::int64_t>();
-
-            if (value == 0 || value == 1) {
-                outputValue = static_cast<int>(value);
-                return true;
+    // Skips items of a container whose header was just read. Iterative, no
+    // recursion: every item costs at least one byte, so the count stays bounded.
+    bool SkipItems(std::uint64_t pending)
+    {
+        while (pending > 0) {
+            MessagePackValue value;
+            if (pending > length_ - position_ || !ReadHeader(value)) {
+                return false;
             }
+            --pending;
+            if (value.kind == MessagePackValue::Kind::Array) pending += value.length;
+            if (value.kind == MessagePackValue::Kind::Map) pending += 2ULL * value.length;
+        }
+        return true;
+    }
 
+private:
+    bool Take(std::size_t count, std::uint64_t &value)
+    {
+        if (length_ - position_ < count) {
             return false;
         }
+        std::uint64_t result = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            result = (result << 8) | data_[position_++];
+        }
+        value = result;
+        return true;
+    }
 
-        default:
-            SkipOneMessagePackValue(unpacker);
+    bool Skip(std::uint64_t count)
+    {
+        if (length_ - position_ < count) {
             return false;
+        }
+        position_ += static_cast<std::size_t>(count);
+        return true;
     }
+
+    bool ReadString(std::uint64_t length, MessagePackValue &value)
+    {
+        if (length_ - position_ < length) {
+            return false;
+        }
+        value.kind = MessagePackValue::Kind::Str;
+        value.text = std::string_view(reinterpret_cast<const char *>(data_) + position_, static_cast<std::size_t>(length));
+        position_ += static_cast<std::size_t>(length);
+        return true;
+    }
+
+    const std::uint8_t *data_;
+    std::size_t length_;
+    std::size_t position_ = 0;
+};
+
+// ---- SCADALGERIA shapes ------------------------------------------------------
+
+static std::array<std::uint8_t, 96> telemetryBuffer{};
+static std::array<std::uint8_t, 320> resultBuffer{};
+
+static std::size_t EncodeTelemetry(int inputValue)
+{
+    MessagePackWriter writer(telemetryBuffer);
+    writer.BeginPacket();
+    writer.Array(3);                                   // TagFrameBatch
+    writer.Array(1);                                   //   Frames
+    writer.Array(5);                                   //     TagFrame
+    writer.Str(InputTagAddress);
+    writer.Float64(static_cast<double>(inputValue));   //     ValNum 0.0 / 1.0
+    writer.Nil();                                      //     ValStr
+    writer.Uint(0);                                    //     TsUnixMs 0 = platform stamps
+    writer.Uint(QualityGood);                          //     Quality
+    writer.Nil();                                      //   TraceId
+    writer.Uint(1);                                    //   SchemaVersion
+    return writer.Length();
 }
 
-static bool DecryptEnvelope(const Bytes &envelope, Bytes &plaintext)
+static std::size_t EncodeCommandResult(const CachedResult &result)
 {
-    MsgPack::Unpacker unpacker;
+    MessagePackWriter writer(resultBuffer);
+    writer.BeginPacket();
+    writer.Array(5);                                   // CommandResult
+    writer.Str(result.Id());
+    writer.Bool(result.success);
+    if (result.success) {
+        writer.Nil();                                  // ErrorMessage
+        writer.Str(result.appliedValue ? R"({"appliedValue":1})" : R"({"appliedValue":0})");
+    } else {
+        writer.Str(result.error);
+        writer.Nil();                                  // Data
+    }
+    writer.Uint(1);                                    // SchemaVersion
+    return writer.Length();
+}
 
-    if (!unpacker.feed(envelope.data(), envelope.size()) ||
-        unpacker.unpackArraySize() != 6) {
-        return false;
+struct Command {
+    std::string_view id;
+    std::uint32_t fieldCount = 0;
+    MessagePackValue address, value, expiry, requiresConfirmation, confirmed, schema;
+};
+
+// Returns nullptr on success, otherwise why the packet must be dropped. A
+// dropped packet has no usable Id, so no result can be correlated.
+static const char *DecodeCommand(const std::uint8_t *payload, std::size_t length, Command &command)
+{
+    using Kind = MessagePackValue::Kind;
+    if (length == 0 || length > MaxPacketBytes) {
+        return "Command packet is empty or too large";
     }
 
-    String envelopeKeyId = unpacker.unpackString().c_str();
-    Bytes nonce = unpacker.unpackBinary<std::uint8_t>();
-    Bytes ciphertext = unpacker.unpackBinary<std::uint8_t>();
-    Bytes tag = unpacker.unpackBinary<std::uint8_t>();
-    std::uint64_t sequence = unpacker.unpackUInt<std::uint64_t>();
-    std::uint64_t timestampMs = unpacker.unpackUInt<std::uint64_t>();
-
-    if (!unpacker.decoded() ||
-        envelopeKeyId != keyId ||
-        nonce.size() != 12 ||
-        tag.size() != 16) {
-        return false;
+    // 1) The whole payload must be exactly one well-formed MessagePack value.
+    MessagePackReader check(payload, length);
+    if (!check.SkipItems(1) || check.Position() != length) {
+        return "Command packet is not valid MessagePack";
     }
 
-    return DecryptAesGcm(
-        ciphertext,
-        nonce,
-        tag,
-        BuildAad(sequence, timestampMs),
-        plaintext);
+    // 2) Packet = [2, Sequence > 0, Timestamp > 0, Body:array]
+    MessagePackReader reader(payload, length);
+    MessagePackValue packet, version, sequence, timestamp, body;
+    if (!reader.ReadHeader(packet) || packet.kind != Kind::Array || packet.length != 4 ||
+        !reader.ReadValue(version) || version.kind != Kind::Int || version.integer != static_cast<std::int64_t>(PacketVersion) ||
+        !reader.ReadValue(sequence) || !sequence.IsPositiveInt() ||
+        !reader.ReadValue(timestamp) || !timestamp.IsPositiveInt() ||
+        !reader.ReadHeader(body) || body.kind != Kind::Array) {
+        return "Unsupported command packet";
+    }
+
+    // 3) Body[0] = Id, a non-empty string of at most 128 bytes.
+    MessagePackValue id;
+    if (body.length == 0 || !reader.ReadValue(id) || id.kind != Kind::Str ||
+        id.text.empty() || id.text.size() > CommandIdMaxBytes) {
+        return "Command without a valid Id";
+    }
+
+    command = Command{};
+    command.id = id.text;
+    command.fieldCount = body.length;
+
+    // 4) Remaining fields by position; anything beyond the tenth is ignored
+    //    here because a 10-field check follows in STEP 8.
+    MessagePackValue ignored;
+    MessagePackValue *fields[10] = {
+        nullptr, &command.address, &command.value, &ignored, &command.expiry,
+        &ignored, &ignored, &command.requiresConfirmation, &command.confirmed, &command.schema,
+    };
+    for (std::uint32_t index = 1; index < body.length && index < 10; ++index) {
+        if (!reader.ReadValue(*fields[index])) {
+            return "Command packet is not valid MessagePack";
+        }
+    }
+    return nullptr;
 }
 
 
-// ============================================================================
-// STEP 7 OF 9 — MQTT HELPERS, AUTHENTICATION, AND TELEMETRY
-// ============================================================================
-
-static bool PublishQos1(const char *topic, const Bytes &payload)
+// Publishes one ready packet at QoS 1, retain=false. The size is known, so
+// ArduinoMqttClient streams it without its own payload buffer, and
+// endMessage() waits for the PUBACK.
+static bool PublishPacket(const char *topic, const std::uint8_t *packet, std::size_t length)
 {
-    if (!mqtt.beginMessage(
-            topic,
-            static_cast<unsigned long>(payload.size()),
-            false,  // retain
-            1)) {   // QoS 1
+    if (length == 0 || !mqtt.beginMessage(topic, static_cast<unsigned long>(length), false, 1)) {
         return false;
     }
-
-    if (mqtt.write(payload.data(), payload.size()) != payload.size()) {
+    if (mqtt.write(packet, length) != length) {
         mqtt.stop();
         return false;
     }
-
-    // ArduinoMqttClient waits for PUBACK inside endMessage() for QoS1.
     return mqtt.endMessage() == 1;
 }
 
-static bool PublishEncryptedQos1(const char *topic, const Bytes &innerPayload)
-{
-    return PublishQos1(topic, EncryptEnvelope(innerPayload));
-}
-
-static bool AuthenticateFromChallenge(const Bytes &payload)
-{
-    MsgPack::Unpacker unpacker;
-
-    if (!unpacker.feed(payload.data(), payload.size()) ||
-        unpacker.unpackArraySize() != 2) {
-        Serial.println("Rejected malformed SCADALGERIA auth challenge");
-        return false;
-    }
-
-    Bytes serverNonce = unpacker.unpackBinary<std::uint8_t>();
-    std::uint64_t expiresAtMs = unpacker.unpackUInt<std::uint64_t>();
-
-    if (!unpacker.decoded() ||
-        serverNonce.size() != 16 ||
-        CurrentUnixTimeMs() >= expiresAtMs) {
-        Serial.println("Rejected invalid or expired auth challenge");
-        return false;
-    }
-
-    std::array<std::uint8_t, 16> clientNonce{};
-    std::array<std::uint8_t, 32> proof{};
-    std::array<std::uint8_t, 32> derivedKey{};
-
-    esp_fill_random(clientNonce.data(), clientNonce.size());
-
-    if (!ComputeAuthenticationProof(serverNonce, clientNonce, proof) ||
-        !DeriveSessionKey(serverNonce, clientNonce, derivedKey)) {
-        return false;
-    }
-
-    sessionKey = derivedKey;
-
-    Bytes authResponse = BuildAuthResponse(clientNonce, proof);
-    if (!PublishQos1(authResponseTopic, authResponse)) {
-        return false;
-    }
-
-    // There is no custom AUTH_OK packet. Prove promotion by subscribing to
-    // the exact post-auth command topic and requiring the granted QoS to be 1.
-    if (!mqtt.subscribe(commandsTopic, 1) || mqtt.subscribeQoS() != 1) {
-        Serial.println("The broker did not grant the post-auth command subscription");
-        ClearApplicationSession();
-        return false;
-    }
-
-    authenticated = true;
-    Serial.println("SCADALGERIA application session authenticated");
-    return true;
-}
-
-static void PublishTelemetry()
-{
-    if (!authenticated) {
-        return;
-    }
-
-    Bytes telemetry = BuildTelemetry(ReadDigitalInput());
-
-    if (!PublishEncryptedQos1(telemetryTopic, telemetry)) {
-        Serial.println("Telemetry publish failed; reconnect will re-authenticate");
-    }
-
-    // MQTT PUBACK proves transport delivery only. the platform may still reject the
-    // batch for replay, clock skew, ACL, tag/type/quality/range, or rate limits.
-}
-
 
 // ============================================================================
-// STEP 8 OF 9 — COMMAND VALIDATION, LOCAL ACTUATION, AND COMMAND RESULT
+// STEP 7 OF 9 — TELEMETRY: ON CHANGE + HEARTBEAT + TOKEN BUCKET
+//
+// di.input1 is sent when it changes and re-sent every heartbeatTimeoutSeconds/2
+// so the connection stays online. The token bucket enforces the copied
+// sustainedBatchesPerSecond / burstCapacity in integer milli-tokens. When no
+// token is available only a "pending" flag is kept: the latest value wins,
+// nothing queues. TsUnixMs = 0 asks the platform to stamp the capture time.
 // ============================================================================
 
-static void HandleCommand(const Bytes &encryptedPayload)
-{
-    Bytes plaintext;
-
-    if (!DecryptEnvelope(encryptedPayload, plaintext)) {
-        Serial.println("Rejected command envelope: key/shape/GCM validation failed");
-        return;
+class TokenBucket {
+public:
+    void Reset(std::uint64_t nowMs)
+    {
+        milliTokens_ = static_cast<std::int64_t>(burstCapacity) * 1000;
+        updatedMs_ = nowMs;
     }
 
-    MsgPack::Unpacker unpacker;
-
-    if (!unpacker.feed(plaintext.data(), plaintext.size()) ||
-        unpacker.unpackArraySize() != 10) {
-        Serial.println("Rejected malformed CommandDto");
-        return;
-    }
-
-    String commandId = unpacker.unpackString().c_str();
-    String tagAddress = unpacker.unpackString().c_str();
-
-    if (!unpacker.decoded() || commandId.length() == 0) {
-        return;
-    }
-
-    Bytes cachedResult = FindCachedCommandResult(commandId);
-    if (!cachedResult.empty()) {
-        PublishEncryptedQos1(commandResultTopic, cachedResult);
-        return;
-    }
-
-    // CommandDto[2] = Value (dynamic). Read only 0/1 for this digital output.
-    int requestedValue = 0;
-    bool valueValid = ReadOutputBit(unpacker, requestedValue);
-
-    // [3] Timestamp exists in the contract but is not needed for this action.
-    SkipOneMessagePackValue(unpacker);
-
-    // [4] Expiry is Unix epoch seconds and MUST be enforced locally.
-    std::int64_t expiryEpochSeconds = unpacker.unpackInt<std::int64_t>();
-
-    // [5] LeasedUntil and [6] TraceId are not required for the GPIO write.
-    SkipOneMessagePackValue(unpacker);
-    SkipOneMessagePackValue(unpacker);
-
-    // Confirmation flags are typed booleans. Do not coerce strings/numbers.
-    if (unpacker.getType() != MsgPack::Type::BOOL) {
-        Serial.println("Rejected command with malformed RequiresConfirmation");
-        return;
-    }
-    bool requiresConfirmation = unpacker.unpackBool();
-
-    if (unpacker.getType() != MsgPack::Type::BOOL) {
-        Serial.println("Rejected command with malformed Confirmed flag");
-        return;
-    }
-    bool confirmed = unpacker.unpackBool();
-
-    std::int64_t schemaVersion = unpacker.unpackInt<std::int64_t>();
-
-    if (!unpacker.decoded()) {
-        Serial.println("Rejected malformed CommandDto fields");
-        return;
-    }
-
-    String error;
-
-    if (schemaVersion != 2) {
-        error = "unsupported command schema";
-    } else if (tagAddress != OUTPUT_TAG_ADDRESS) {
-        error = "unsupported command address";
-    } else if (expiryEpochSeconds <= 0 ||
-               static_cast<std::uint64_t>(expiryEpochSeconds) <=
-                   CurrentUnixTimeMs() / 1000ULL) {
-        error = "command expired";
-    } else if (requiresConfirmation && !confirmed) {
-        error = "operator confirmation required";
-    } else if (!valueValid) {
-        error = "do.output1 accepts only 0 or 1";
-    } else if (!WriteDigitalOutput(requestedValue)) {
-        error = "local output write failed";
-    }
-
-    bool success = error.length() == 0;
-
-    Bytes result = BuildCommandResult(
-        commandId,
-        success,
-        error,
-        requestedValue);
-
-    PersistCommandResult(commandId, result);
-    PublishEncryptedQos1(commandResultTopic, result);
-}
-
-static void ProcessIncomingMqttMessage()
-{
-    int messageSize = mqtt.parseMessage();
-
-    if (messageSize <= 0) {
-        return;
-    }
-
-    String topic = mqtt.messageTopic();
-    Bytes payload(static_cast<std::size_t>(messageSize));
-
-    for (int index = 0; index < messageSize; ++index) {
-        int byteRead = mqtt.read();
-        if (byteRead < 0) {
-            return;
+    bool TryTake(std::uint64_t nowMs)
+    {
+        const std::int64_t capacity = static_cast<std::int64_t>(burstCapacity) * 1000;
+        // elapsed ms x tokens/s = milli-tokens
+        const std::int64_t refill = static_cast<std::int64_t>(nowMs - updatedMs_) *
+                                    static_cast<std::int64_t>(batchesPerSecond);
+        updatedMs_ = nowMs;
+        milliTokens_ = std::min(capacity, milliTokens_ + refill);
+        if (milliTokens_ >= 1000) {
+            milliTokens_ -= 1000;
+            return true;
         }
-
-        payload[static_cast<std::size_t>(index)] =
-            static_cast<std::uint8_t>(byteRead);
+        return false;
     }
 
-    if (topic == authChallengeTopic) {
-        AuthenticateFromChallenge(payload);
-        return;
-    }
+private:
+    std::int64_t milliTokens_ = 0;
+    std::uint64_t updatedMs_ = 0;
+};
 
-    if (authenticated && topic == commandsTopic) {
-        HandleCommand(payload);
-    }
-}
+static TokenBucket telemetryBucket;
+static int lastSentValue = -1;
+static bool telemetryPending = false;
+static std::uint64_t nextHeartbeatMs = 0;
 
-
-// ============================================================================
-// STEP 9 OF 9 — MQTT 3.1.1 LIFECYCLE, RECONNECT, AND MAIN LOOP
-// ============================================================================
-//
-// ArduinoMqttClient emits MQTT protocol level 4 (MQTT 3.1.1). We explicitly
-// request CleanSession=true and an empty MQTT password.
-//
-// On every reconnect we discard the old application session key and repeat
-// the challenge flow. Durable Seq and command-result cache remain intact.
-
-unsigned long reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-unsigned long nextReconnectAttemptMs = 0;
-unsigned long lastTelemetryMs = 0;
-
-static bool SubscribeToAuthChallenge()
+static bool PublishDigitalInput(int value)
 {
-    if (!mqtt.subscribe(authChallengeTopic, 1)) {
+    if (!PublishPacket(telemetryTopic, telemetryBuffer.data(), EncodeTelemetry(value))) {
         return false;
     }
-
-    // subscribe() returns true for any granted QoS 0..2. SCADALGERIA Direct Firmware protocol for
-    // this example is QoS1, so inspect the actual SUBACK grant as well.
-    return mqtt.subscribeQoS() == 1;
-}
-
-static bool ConnectMqttAndBeginAuthentication()
-{
-    ClearApplicationSession();
-
-    mqtt.setId(clientId);
-    mqtt.setUsernamePassword(mqttUsername, "");
-    mqtt.setCleanSession(true);
-    mqtt.setKeepAliveInterval(60);
-    mqtt.setConnectionTimeout(10 * 1000UL);
-
-    Serial.printf("Connecting to %s:%u with MQTT 3.1.1...\n", mqttHost, mqttPort);
-
-    if (!mqtt.connect(mqttHost, mqttPort)) {
-        Serial.printf("MQTT connect failed, code=%d\n", mqtt.connectError());
-        return false;
-    }
-
-    if (!SubscribeToAuthChallenge()) {
-        Serial.println("Auth challenge subscription was not granted at QoS1");
-        mqtt.stop();
-        return false;
-    }
-
-    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-    Serial.println("MQTT connected; waiting for SCADALGERIA auth challenge");
+    Serial.printf("Telemetry sent: di.input1=%d\n", value);
     return true;
 }
 
-static void MaintainMqttConnection()
+static void ServiceTelemetry(std::uint64_t nowMs)
 {
-    if (mqtt.connected()) {
+    const int value = ReadDigitalInput();
+    if (value != lastSentValue || nowMs >= nextHeartbeatMs) {
+        telemetryPending = true;
+    }
+    if (telemetryPending && telemetryBucket.TryTake(nowMs) && PublishDigitalInput(value)) {
+        lastSentValue = value;
+        telemetryPending = false;
+        nextHeartbeatMs = nowMs + heartbeatIntervalMs;
+    }
+}
+
+
+// ============================================================================
+// STEP 8 OF 9 — COMMAND VALIDATION, ACTUATION, AND RESULT
+//
+// Order: decode → dedupe by Id (cached result re-sent with a new sequence,
+// no actuation) → validate (field count, schema, address, expiry,
+// confirmation, value) → actuate → cache → publish result.
+//
+// The MQTT callback only copies the payload into a small fixed inbox; the
+// command is handled later from loop(), because ArduinoMqttClient can invoke
+// the callback while endMessage() is waiting for a PUBACK.
+// ============================================================================
+
+constexpr std::size_t InboxSlots = 4;
+constexpr std::size_t InboxSlotBytes = 1024;
+
+struct InboundCommand {
+    std::size_t length = 0;
+    std::uint8_t payload[InboxSlotBytes]{};
+};
+
+static std::array<InboundCommand, InboxSlots> inbox{};
+static std::size_t inboxHead = 0;
+static std::size_t inboxCount = 0;
+
+static void OnMqttMessage(int messageSize)
+{
+    // The only subscription is the commands topic, so every PUBLISH is a
+    // command packet. The whole payload is always read: ArduinoMqttClient
+    // sends the PUBACK when the last byte has been read.
+    const std::size_t size = messageSize > 0 ? static_cast<std::size_t>(messageSize) : 0;
+    if (size > InboxSlotBytes || inboxCount == InboxSlots) {
+        std::uint8_t discard[64];
+        while (mqtt.available() > 0 && mqtt.read(discard, sizeof(discard)) > 0) {
+        }
+        Serial.println(size > InboxSlotBytes ? "Command packet dropped: larger than the inbox slot"
+                                             : "Command packet dropped: inbox full");
         return;
     }
 
-    // Never continue encrypting with a key from a dead MQTT connection.
-    ClearApplicationSession();
+    InboundCommand &slot = inbox[(inboxHead + inboxCount) % InboxSlots];
+    slot.length = 0;
+    while (slot.length < size) {
+        const int read = mqtt.read(slot.payload + slot.length, size - slot.length);
+        if (read <= 0) {
+            return;  // connection lost mid-message; nothing is queued
+        }
+        slot.length += static_cast<std::size_t>(read);
+    }
+    ++inboxCount;
+}
 
-    if (WiFi.status() != WL_CONNECTED) {
+static void PublishCommandResult(const CachedResult &result)
+{
+    if (!PublishPacket(resultsTopic, resultBuffer.data(), EncodeCommandResult(result))) {
+        Serial.println("Command result publish failed");
+    }
+}
+
+static bool ParseOutputBit(const MessagePackValue &value, int &bit)
+{
+    using Kind = MessagePackValue::Kind;
+    if (value.kind == Kind::Bool) {
+        bit = value.boolean ? 1 : 0;
+        return true;
+    }
+    if (value.kind == Kind::Int && !value.aboveInt64 && (value.integer == 0 || value.integer == 1)) {
+        bit = static_cast<int>(value.integer);
+        return true;
+    }
+    if (value.kind == Kind::Float && (value.real == 0.0 || value.real == 1.0)) {
+        bit = value.real == 1.0 ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
+// Returns nullptr when the command was applied, otherwise the error message.
+static const char *ExecuteCommand(const Command &command, int &appliedValue,
+                                  char *error, std::size_t errorCapacity)
+{
+    using Kind = MessagePackValue::Kind;
+    if (command.fieldCount != 10) {
+        return "Command must contain exactly 10 fields";
+    }
+    if (command.schema.kind != Kind::Int || command.schema.aboveInt64 || command.schema.integer != 2) {
+        if (command.schema.kind == Kind::Int && !command.schema.aboveInt64) {
+            std::snprintf(error, errorCapacity, "Unsupported command schema version %lld",
+                          static_cast<long long>(command.schema.integer));
+            return error;
+        }
+        return "Unsupported command schema version";
+    }
+    if (command.address.kind != Kind::Str || command.address.text != OutputTagAddress) {
+        if (command.address.kind == Kind::Str) {
+            std::snprintf(error, errorCapacity, "Unsupported command address: %.*s",
+                          static_cast<int>(std::min<std::size_t>(command.address.text.size(), 64)),
+                          command.address.text.data());
+            return error;
+        }
+        return "Unsupported command address";
+    }
+    if (command.expiry.kind != Kind::Int ||
+        (!command.expiry.aboveInt64 && command.expiry.integer <= static_cast<std::int64_t>(CurrentUnixMs() / 1000))) {
+        return "Command expired";
+    }
+    const bool requiresConfirmation = command.requiresConfirmation.kind == Kind::Bool && command.requiresConfirmation.boolean;
+    const bool confirmed = command.confirmed.kind == Kind::Bool && command.confirmed.boolean;
+    if (requiresConfirmation && !confirmed) {
+        return "Command requires operator confirmation";
+    }
+    if (!ParseOutputBit(command.value, appliedValue)) {
+        return "do.output1 accepts only 0 or 1";
+    }
+    if (!WriteDigitalOutput(appliedValue)) {
+        return "Local output write failed";
+    }
+    Serial.printf("Command applied: do.output1=%d\n", appliedValue);
+    return nullptr;
+}
+
+static void HandleCommand(const std::uint8_t *payload, std::size_t length)
+{
+    Command command;
+    const char *dropReason = DecodeCommand(payload, length, command);
+    if (dropReason != nullptr) {
+        Serial.printf("Command packet dropped: %s\n", dropReason);
         return;
     }
 
-    unsigned long now = millis();
-    if (static_cast<long>(now - nextReconnectAttemptMs) < 0) {
+    if (const CachedResult *cached = resultCache.Find(command.id)) {
+        Serial.printf("Command redelivery %.*s: re-sending cached result\n",
+                      static_cast<int>(command.id.size()), command.id.data());
+        PublishCommandResult(*cached);
         return;
     }
 
-    if (ConnectMqttAndBeginAuthentication()) {
-        nextReconnectAttemptMs = 0;
-        return;
+    char error[ErrorMessageMaxBytes + 1];
+    int appliedValue = 0;
+    const char *failure = ExecuteCommand(command, appliedValue, error, sizeof(error));
+    if (failure != nullptr) {
+        Serial.printf("Command rejected: %s\n", failure);
     }
 
-    nextReconnectAttemptMs = now + reconnectDelayMs;
-    reconnectDelayMs = std::min(
-        reconnectDelayMs * 2,
-        MAX_RECONNECT_DELAY_MS);
+    PublishCommandResult(resultCache.Store(command.id, failure == nullptr, appliedValue, failure));
+}
+
+static void DrainInbox()
+{
+    while (inboxCount > 0 && mqtt.connected()) {
+        const InboundCommand &slot = inbox[inboxHead];
+        inboxHead = (inboxHead + 1) % InboxSlots;
+        --inboxCount;
+        HandleCommand(slot.payload, slot.length);
+    }
+}
+
+
+// ============================================================================
+// STEP 9 OF 9 — MQTT LIFECYCLE, RECONNECT, AND MAIN LOOP
+//
+// CONNACK 4 (bad credentials) and 5 (not authorized) are permanent: stop
+// instead of hammering the broker. Other failures reconnect after 1 s, 2 s,
+// 4 s ... 60 s plus up to 50 % random jitter. The session is ready after the
+// commands SUBACK grants QoS 1.
+// ============================================================================
+
+constexpr std::uint32_t ReconnectMinMs = 1000;
+constexpr std::uint32_t ReconnectMaxMs = 60000;
+
+static std::uint32_t reconnectDelayMs = ReconnectMinMs;
+static std::uint64_t nextConnectAttemptMs = 0;
+
+static void ScheduleReconnect(std::uint64_t nowMs)
+{
+    const std::uint32_t jitter = esp_random() % (reconnectDelayMs / 2 + 1);
+    nextConnectAttemptMs = nowMs + reconnectDelayMs + jitter;
+    Serial.printf("Reconnecting in %u ms\n", static_cast<unsigned>(reconnectDelayMs + jitter));
+    reconnectDelayMs = std::min(reconnectDelayMs * 2, ReconnectMaxMs);
+}
+
+static bool ConnectAndSubscribe()
+{
+    Serial.printf("Connecting to mqtts://%s:%u as %s\n", mqttHost, mqttPort, clientId);
+    if (!mqtt.connect(mqttHost, mqttPort)) {
+        const int code = mqtt.connectError();
+        Serial.printf("MQTT connect failed, code=%d\n", code);
+        if (code == MQTT_BAD_USER_NAME_OR_PASSWORD || code == MQTT_NOT_AUTHORIZED) {
+            StopForever("CONNECT rejected; check the API-key secret, its scopes and its connection binding");
+        }
+        char tlsError[96];
+        if (networkClient.lastError(tlsError, sizeof(tlsError)) != 0) {
+            Serial.printf("TLS: %s\n", tlsError);
+        }
+        return false;
+    }
+
+    // subscribe() waits for the SUBACK; subscribeQoS() is the granted QoS.
+    if (!mqtt.subscribe(commandsTopic, 1) || mqtt.subscribeQoS() != 1) {
+        if (mqtt.connected()) {
+            StopForever("command subscription refused (does the API key have the 'Read commands' scope?)");
+        }
+        return false;  // connection dropped while waiting: retry with backoff
+    }
+
+    sessionReady = true;
+    reconnectDelayMs = ReconnectMinMs;  // a healthy session resets the backoff
+    lastSentValue = -1;                 // re-send after every new session
+    telemetryBucket.Reset(MonotonicMs());
+    Serial.println("Session ready: telemetry and commands enabled");
+    return true;
+}
+
+static void WaitForWiFiAndUtcTime()
+{
+    // The surrounding application owns Wi-Fi provisioning (WiFi.begin(...)).
+    while (WiFi.status() != WL_CONNECTED) {
+        Serial.println("Waiting for Wi-Fi...");
+        delay(1000);
+    }
+
+    configTime(0, 0, "pool.ntp.org");
+    while (std::time(nullptr) < 1700000000) {
+        Serial.println("Waiting for SNTP time synchronization...");
+        delay(500);
+    }
+    Serial.println("UTC time synchronized");
 }
 
 void setup()
@@ -1094,46 +1128,37 @@ void setup()
     Serial.begin(115200);
 
     InitializeDigitalIo();
-    LoadScadalgeriaProvisioning();
-    LoadDurableState();
+    LoadConfiguration();
+    LoadApiKeySecret();
+    CreateClientId();
+    WaitForWiFiAndUtcTime();
 
-    // The surrounding application should own Wi-Fi provisioning. This snippet
-    // fails closed if connectivity is not already established.
-    if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("Wi-Fi must be connected before SCADALGERIA starts");
-        abort();
-    }
-
-    // The outer encrypted envelope timestamp is part of platform replay/clock
-    // validation. Do not publish with an unsynchronized device clock.
-    configTime(0, 0, "pool.ntp.org");
-
-    while (time(nullptr) < 1700000000) {
-        delay(100);
-    }
-
-    ConnectMqttAndBeginAuthentication();
+    ConfigureTlsAndMqtt();
+    mqtt.onMessage(OnMqttMessage);
 }
 
 void loop()
 {
-    MaintainMqttConnection();
+    const std::uint64_t now = MonotonicMs();
 
     if (!mqtt.connected()) {
+        if (sessionReady) {
+            sessionReady = false;
+            Serial.println("MQTT disconnected");
+            ScheduleReconnect(now);
+        } else if (now >= nextConnectAttemptMs && WiFi.status() == WL_CONNECTED && !ConnectAndSubscribe()) {
+            ScheduleReconnect(now);
+        }
         delay(10);
         return;
     }
 
-    ProcessIncomingMqttMessage();
+    mqtt.poll();       // keep-alive + inbound packets (fills the inbox)
+    DrainInbox();      // commands → results
 
-    unsigned long now = millis();
-    if (authenticated && now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
-        lastTelemetryMs = now;
-        PublishTelemetry();
+    if (mqtt.connected()) {
+        ServiceTelemetry(now);
     }
 
-    // Keep the loop responsive so MQTT keepalive and incoming command traffic
-    // are serviced. In production, use the copied configuration telemetryPolicy rather
-    // than treating this fixed 1-second example cadence as a platform limit.
-    delay(2);
+    delay(10);
 }

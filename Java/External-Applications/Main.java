@@ -1,19 +1,42 @@
-/**
+/*
  * SCADALGERIA Direct Firmware example — Raspberry Pi 5 / Java
  *
- * The example demonstrates one complete Direct Firmware integration:
+ * This single source file demonstrates the complete device-side lifecycle of
+ * the current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
+ * packet v2):
  *
- *   BCM17 -> "di.input1" telemetry -> SCADALGERIA
- *   BCM27 <- "do.output1" command  <- SCADALGERIA
+ *   1. Load the copied firmware configuration (schema v3) and the separately
+ *      supplied API-key secret.
+ *   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
+ *      copied CA (loaded from memory) and the broker host name.
+ *   3. Authenticate with the CONNECT password (the API-key secret).
+ *   4. Subscribe to the exact commands topic at QoS 1.
+ *   5. Publish the digital input on change and as a heartbeat, within the
+ *      copied telemetry policy.
+ *   6. Receive a digital-output command, deduplicate and validate it, apply
+ *      it, and publish the command result.
+ *   7. Reconnect with exponential backoff and jitter.
  *
- * The code intentionally keeps the protocol visible. It uses ordinary Paho,
- * MessagePack, JCA/JCE, and Pi4J APIs instead of hiding the wire contract
- * behind a made-up SCADALGERIA SDK.
+ * Hardware used by the snippet:
+ *
+ *   BCM17 -> active-low digital input -> SCADALGERIA tag "di.input1"
+ *   BCM27 -> digital output          <- SCADALGERIA tag "do.output1"
+ *
+ * This is a protocol + GPIO reference, not a complete deployment. The
+ * surrounding application owns service management, watchdogs, network
+ * provisioning, OTA, secret provisioning, and production diagnostics.
  */
 
 
 // ============================================================================
 // STEP 1 OF 9 — IMPORTS AND TARGET NOTES
+//
+//   Eclipse Paho MQTT v3 -> MQTT 3.1.1 over TLS
+//   msgpack-core         -> MessagePack packer / unpacker (no reflection-based mapping)
+//   Jackson Databind     -> reads the copied JSON configuration once
+//   Pi4J                 -> Raspberry Pi 5 GPIO
+//
+// TLS (JSSE), X.509 and the CSPRNG come from the JDK.
 // ============================================================================
 
 import com.pi4j.Pi4J;
@@ -25,184 +48,163 @@ import com.pi4j.io.gpio.digital.PullResistance;
 
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
 import org.eclipse.paho.client.mqttv3.IMqttToken;
-import org.eclipse.paho.client.mqttv3.MqttCallbackExtended;
-import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttAsyncClient;
+import org.eclipse.paho.client.mqttv3.MqttCallback;
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
+import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 
 import org.msgpack.core.MessageBufferPacker;
+import org.msgpack.core.MessageFormat;
 import org.msgpack.core.MessagePack;
 import org.msgpack.core.MessageUnpacker;
-import org.msgpack.value.Value;
+import org.msgpack.value.ValueType;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import javax.crypto.Cipher;
-import javax.crypto.Mac;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
+import java.security.KeyStore;
 import java.security.SecureRandom;
-import java.time.Instant;
-import java.util.Arrays;
-import java.util.Base64;
-import java.util.Properties;
+import java.security.cert.CertificateFactory;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 
 
 public final class Main {
 
     // ========================================================================
-    // ========================================================================
-    // STEP 2 OF 9 — CONNECTION COPY JSON + API KEY SECRET
+    // STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
     //
-    // Save Connection → Copy firmware configuration → Copy JSON as
-    // `scadalgeria-connection.json`. Supply SCADALGERIA_API_KEY separately.
+    //   Connections → your connection → Copy firmware configuration → Download JSON
+    //   saves the non-secret "scadalgeria-firmware.json":
+    //
+    //       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+    //       mqtt.topics.telemetry / commands / commandResults
+    //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
+    //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
+    //       tags[] = { address, dataType, direction [, sourceAddress] }
+    //
+    // The API-key secret is never in that file. It is the MQTT CONNECT password
+    // and comes from the SCADALGERIA_API_KEY environment variable.
     // ========================================================================
 
-    private static final SecureRandom RANDOM = new SecureRandom();
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String CONFIG_SCHEMA = "scadalgeria.direct-firmware.provisioning";
+    private static final int CONFIG_SCHEMA_VERSION = 3;
+
     private static final String INPUT_TAG_ADDRESS = "di.input1";
     private static final String OUTPUT_TAG_ADDRESS = "do.output1";
 
-    private record ConnectionConfiguration(
+    private record Configuration(
         String host,
         int port,
-        String clientId,
-        String mqttUsername,
-        String apiKeyId,
-        String apiKeyToken,
-        String authChallengeTopic,
-        String authResponseTopic,
+        String caCertificatePem,
+        String username,
         String telemetryTopic,
         String commandsTopic,
-        String commandResultTopic
+        String resultsTopic,
+        int batchesPerSecond,
+        int burstCapacity,
+        int heartbeatSeconds
     ) {}
 
-    private static String requiredSecret(String name) {
-        String value = System.getenv(name);
-        if (value == null || value.isBlank()) throw new IllegalStateException("Missing required secret: " + name);
-        return value;
-    }
-
-    private static JsonNode requiredObject(JsonNode parent, String name) {
-        JsonNode value = parent.get(name);
-        if (value == null || !value.isObject()) throw new IllegalStateException("Copied configuration field '" + name + "' must be an object");
-        return value;
-    }
-
-    private static String requiredString(JsonNode parent, String name) {
-        JsonNode value = parent.get(name);
-        if (value == null || !value.isTextual() || value.asText().isBlank()) throw new IllegalStateException("Copied configuration field '" + name + "' is missing or invalid");
+    private static String requireText(JsonNode parent, String key) {
+        JsonNode value = parent.path(key);
+        if (!value.isTextual() || value.asText().isEmpty())
+            throw new IllegalStateException("Copied configuration field '" + key + "' is missing or empty");
         return value.asText();
     }
 
-    private static String createUniqueClientId() {
-        byte[] random = new byte[8];
-        RANDOM.nextBytes(random);
-        return "scada-" + java.util.HexFormat.of().formatHex(random);
+    private static int requirePositiveInt(JsonNode parent, String key) {
+        JsonNode value = parent.path(key);
+        if (!value.isInt() || value.intValue() <= 0)
+            throw new IllegalStateException("Copied configuration field '" + key + "' must be a positive integer");
+        return value.intValue();
     }
 
-    private static String resolveClientTopic(String template, String clientId) {
-        int first = template.indexOf("{clientId}");
-        int second = first < 0 ? -1 : template.indexOf("{clientId}", first + 10);
-        if (first < 0 || second >= 0) throw new IllegalStateException("Authentication topic template must contain exactly one {clientId}");
-        return template.substring(0, first) + clientId + template.substring(first + 10);
-    }
-
-    private static void requireBooleanTag(JsonNode root, String address, String direction) {
-        JsonNode tags = root.get("tags");
-        if (tags == null || !tags.isArray()) throw new IllegalStateException("Copied configuration has no tags array");
-        int count = 0;
+    private static void requireTag(JsonNode tags, String address, String direction) {
+        int matches = 0;
+        JsonNode match = null;
         for (JsonNode tag : tags) {
-            if (address.equals(requiredString(tag, "address"))) {
-                count++;
-                if (!"Boolean".equals(requiredString(tag, "dataType")) || !direction.equals(requiredString(tag, "direction")))
-                    throw new IllegalStateException("Tag '" + address + "' must be Boolean/" + direction);
+            if (address.equals(tag.path("address").textValue())) {
+                matches++;
+                match = tag;
             }
         }
-        if (count != 1) throw new IllegalStateException("Copied configuration must contain exactly one tag '" + address + "'");
+        if (matches != 1
+            || !"Boolean".equals(match.path("dataType").textValue())
+            || !direction.equals(match.path("direction").textValue()))
+            throw new IllegalStateException("Configuration must contain exactly one Boolean/" + direction + " tag '" + address + "'");
     }
 
-    private static ConnectionConfiguration loadConnectionConfiguration() {
-        try {
-            String path = System.getenv().getOrDefault("SCADALGERIA_CONFIG_FILE", "scadalgeria-connection.json");
-            JsonNode root = JSON.readTree(Files.readString(Path.of(path)));
+    private static Configuration loadConfiguration() throws IOException {
+        String path = System.getenv().getOrDefault("SCADALGERIA_CONFIG_FILE", "scadalgeria-firmware.json");
+        JsonNode root = new ObjectMapper().readTree(Files.readString(Path.of(path), StandardCharsets.UTF_8));
 
-            if (!"scadalgeria.direct-firmware.connection".equals(requiredString(root, "schema")) || root.path("schemaVersion").asInt(-1) != 1)
-                throw new IllegalStateException("Unsupported SCADALGERIA connection configuration schema");
+        if (!CONFIG_SCHEMA.equals(root.path("schema").textValue())
+            || !root.path("schemaVersion").isInt()
+            || root.path("schemaVersion").intValue() != CONFIG_SCHEMA_VERSION)
+            throw new IllegalStateException("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
 
-            JsonNode connection = requiredObject(root, "connection");
-            JsonNode identity = requiredObject(root, "identity");
-            JsonNode mqtt = requiredObject(root, "mqtt");
-            JsonNode broker = requiredObject(mqtt, "broker");
-            JsonNode topics = requiredObject(mqtt, "topics");
-            JsonNode qos = requiredObject(mqtt, "qos");
-            JsonNode authentication = requiredObject(root, "authentication");
-            JsonNode encryption = requiredObject(root, "encryption");
-            JsonNode kdf = requiredObject(encryption, "sessionKeyDerivation");
-            JsonNode secrets = requiredObject(root, "secrets");
+        JsonNode broker = root.path("mqtt");
+        JsonNode topics = broker.path("topics");
+        JsonNode policy = root.path("telemetryPolicy");
+        JsonNode tags = root.path("tags");
+        if (!tags.isArray())
+            throw new IllegalStateException("Copied configuration field 'tags' must be an array");
 
-            if (!connection.path("enabled").asBoolean(false)) throw new IllegalStateException("The copied Connection is disabled");
-            if (!"3.1.1".equals(requiredString(mqtt, "protocol")) || !mqtt.path("cleanSession").asBoolean(false)) throw new IllegalStateException("MQTT 3.1.1 with cleanSession=true is required");
-            if (!"tcp".equals(requiredString(broker, "transport"))) throw new IllegalStateException("Unsupported copied MQTT transport");
-            if (!"unique-per-active-session".equals(requiredString(mqtt, "clientIdRequirement"))) throw new IllegalStateException("Unsupported clientIdRequirement");
-            if (qos.path("telemetry").asInt(-1) != 1 || qos.path("commands").asInt(-1) != 1 || qos.path("commandResults").asInt(-1) != 1) throw new IllegalStateException("Copied telemetry/command/result QoS must be 1");
-            if (!"HMAC-SHA256".equals(requiredString(authentication, "scheme")) || !"AES-256-GCM".equals(requiredString(encryption, "scheme"))) throw new IllegalStateException("Unsupported authentication/encryption contract");
-            if (!"HKDF-SHA256".equals(requiredString(kdf, "algorithm")) || !"SCADA-ENC-v1".equals(requiredString(kdf, "info"))) throw new IllegalStateException("Unsupported session-key derivation contract");
-            if (secrets.path("apiKeySecretIncluded").asBoolean(true)) throw new IllegalStateException("Connection Copy JSON must never contain the API-key secret");
+        int port = requirePositiveInt(broker, "port");
+        if (port > 65535 || port == 1883)
+            throw new IllegalStateException("The copied port is not an MQTTS port");
+        String caPem = requireText(broker, "caCertificatePem");
+        if (!caPem.contains("-----BEGIN CERTIFICATE-----"))
+            throw new IllegalStateException("The copied CA certificate is missing");
 
-            requireBooleanTag(root, INPUT_TAG_ADDRESS, "Input");
-            requireBooleanTag(root, OUTPUT_TAG_ADDRESS, "Output");
+        requireTag(tags, INPUT_TAG_ADDRESS, "Input");
+        requireTag(tags, OUTPUT_TAG_ADDRESS, "Output");
+        requirePositiveInt(policy, "maxOrdinaryFramesPerBatch"); // this example sends 1 frame per batch
 
-            String clientId = createUniqueClientId();
-            return new ConnectionConfiguration(
-                requiredString(broker, "host"),
-                broker.path("port").asInt(),
-                clientId,
-                requiredString(mqtt, "username"),
-                requiredString(identity, "keyId"),
-                requiredSecret("SCADALGERIA_API_KEY"),
-                resolveClientTopic(requiredString(topics, "authenticationChallenge"), clientId),
-                resolveClientTopic(requiredString(topics, "authenticationResponse"), clientId),
-                requiredString(topics, "telemetry"),
-                requiredString(topics, "commands"),
-                requiredString(topics, "commandResults")
-            );
-        } catch (java.io.IOException ex) {
-            throw new IllegalStateException("Unable to read copied SCADALGERIA connection configuration", ex);
-        }
+        return new Configuration(
+            requireText(broker, "host"),
+            port,
+            caPem,
+            requireText(broker, "username"),
+            requireText(topics, "telemetry"),
+            requireText(topics, "commands"),
+            requireText(topics, "commandResults"),
+            requirePositiveInt(policy, "sustainedBatchesPerSecond"),
+            requirePositiveInt(policy, "burstCapacity"),
+            requirePositiveInt(policy, "heartbeatTimeoutSeconds")
+        );
     }
 
-    private static final ConnectionConfiguration CONFIG = loadConnectionConfiguration();
-    private static final String MQTT_HOST = CONFIG.host();
-    private static final int MQTT_PORT = CONFIG.port();
-    private static final String CLIENT_ID = CONFIG.clientId();
-    private static final String MQTT_USERNAME = CONFIG.mqttUsername();
-    private static final String API_KEY_ID = CONFIG.apiKeyId();
-    private static final String API_KEY_TOKEN = CONFIG.apiKeyToken();
-    private static final String AUTH_CHALLENGE_TOPIC = CONFIG.authChallengeTopic();
-    private static final String AUTH_RESPONSE_TOPIC = CONFIG.authResponseTopic();
-    private static final String TELEMETRY_TOPIC = CONFIG.telemetryTopic();
-    private static final String COMMAND_TOPIC = CONFIG.commandsTopic();
-    private static final String COMMAND_RESULT_TOPIC = CONFIG.commandResultTopic();
+    private static String requiredSecret(String name) {
+        String value = System.getenv(name);
+        if (value == null || value.isEmpty())
+            throw new IllegalStateException("Missing required secret: " + name);
+        return value;
+    }
+
+    private static Configuration config;
+    private static String apiKeySecret;
+    private static String clientId;
 
 
     // ========================================================================
-    //
     // STEP 3 OF 9 — LOCAL DIGITAL I/O
     //
-    // BCM17 is an active-low switch input with a pull-up.
-    // BCM27 is the set-state digital output.
+    //   BCM17 -> input with internal pull-up, switch to GND (active low)
+    //   BCM27 -> output, drive only a logic input or a current-limited LED
     //
     // Never connect an industrial load directly to a Raspberry Pi GPIO.
     // Use appropriate isolation/driver hardware outside this snippet.
@@ -219,7 +221,7 @@ public final class Main {
             DigitalInput.newConfigBuilder(pi4j)
                 .id("scada-di-input1")
                 .name(INPUT_TAG_ADDRESS)
-                .address(17)
+                .bcm(17)
                 .pull(PullResistance.PULL_UP)
                 .build()
         );
@@ -228,1107 +230,508 @@ public final class Main {
             DigitalOutput.newConfigBuilder(pi4j)
                 .id("scada-do-output1")
                 .name(OUTPUT_TAG_ADDRESS)
-                .address(27)
+                .bcm(27)
                 .initial(DigitalState.LOW)
                 .shutdown(DigitalState.LOW)
                 .build()
         );
     }
 
+    /** Returns 1 when the active-low switch is asserted, otherwise 0. */
     private static int readDigitalInput() {
-        return digitalInput.state() == DigitalState.LOW
-            ? 1
-            : 0;
+        return digitalInput.state() == DigitalState.LOW ? 1 : 0;
     }
 
     private static void writeDigitalOutput(int value) {
-        digitalOutput.state(
-            value == 1
-                ? DigitalState.HIGH
-                : DigitalState.LOW
-        );
+        digitalOutput.state(value == 1 ? DigitalState.HIGH : DigitalState.LOW);
+    }
+
+    private static void shutdownDigitalIo() {
+        if (pi4j != null) pi4j.shutdown();
     }
 
 
     // ========================================================================
-    // STEP 4 OF 9 — DURABLE DEVICE STATE
+    // STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded)
     //
-    // The outgoing envelope Seq is durable replay/order state. It survives:
+    // Sequence must keep increasing for the life of the device: the platform
+    // discards a Sequence it has already seen. With a
+    // UTC-synchronized clock this needs no disk writes:
     //
-    //   MQTT reconnects
-    //   process restarts
-    //   host reboot/power loss
+    //     seq = max(lastSeq + 1, currentUnixMs)
     //
-    // The example writes the incremented Seq before returning it. Skipping a
-    // value after a crash is safe; reusing a value is not.
-    //
-    // Command results are cached by CommandDto.Id to handle normal at-least-
-    // once redelivery without applying the same set-state output twice.
+    // The command-result cache answers QoS-1 redelivery without actuating twice.
+    // An access-ordered=false LinkedHashMap gives O(1) lookup, insert and
+    // oldest-first eviction. It lives in RAM: fine for this idempotent set-state
+    // output. A non-idempotent actuator needs a durable command journal.
     // ========================================================================
 
-    private static final DeviceStateStore STATE =
-        new DeviceStateStore(
-            Path.of(".scadalgeria-state.properties")
-        );
+    private static final int MAX_CACHED_RESULTS = 64;
 
+    private record CommandResult(String commandId, boolean success, String errorMessage, String data) {}
 
-    // ========================================================================
-    // STEP 5 OF 9 — AUTHENTICATION CRYPTOGRAPHY AND SESSION STATE
-    //
-    // CONNECT is only transport admission. SCADALGERIA session promotion is:
-    //
-    //   subscribe authChallenge
-    //       ↓
-    //   receive [ServerNonce, ExpiresAtUnixMs]
-    //       ↓
-    //   ClientNonce = SecureRandom(16)
-    //       ↓
-    //   HMAC-SHA256(ServerNonce || ClientNonce || UTF8(ClientId))
-    //       ↓
-    //   publish [ClientNonce, Auth]
-    //       ↓
-    //   derive 32-byte HKDF-SHA256 session key
-    //       ↓
-    //   subscribe exact commands topic
-    //
-    // Every reconnect discards the old session key and repeats this sequence.
-    // ========================================================================
+    private static long lastSequence = 0; // guarded by PUBLISH_LOCK (STEP 6)
 
-    private static final Object SESSION_LOCK = new Object();
+    private static final Map<String, CommandResult> CACHED_RESULTS =
+        new LinkedHashMap<>(MAX_CACHED_RESULTS * 2, 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, CommandResult> eldest) {
+                return size() > MAX_CACHED_RESULTS;
+            }
+        };
 
-    private static byte[] sessionKey;
-    private static volatile boolean authenticated;
-
-    private static MqttClient mqttClient;
-
-    private static long currentUnixMilliseconds() {
-        return Instant.now().toEpochMilli();
+    private static long nextSequence() {
+        lastSequence = Math.max(lastSequence + 1, System.currentTimeMillis());
+        return lastSequence;
     }
 
-    private static long currentUnixSeconds() {
-        return Instant.now().getEpochSecond();
-    }
-
-    private static void setSessionKey(byte[] newKey) {
-        synchronized (SESSION_LOCK) {
-            sessionKey = Arrays.copyOf(
-                newKey,
-                newKey.length
-            );
+    private static CommandResult findCachedResult(String commandId) {
+        synchronized (CACHED_RESULTS) {
+            return CACHED_RESULTS.get(commandId);
         }
     }
 
-    private static byte[] requireSessionKey() {
-        synchronized (SESSION_LOCK) {
-            if (sessionKey == null) {
-                throw new IllegalStateException(
-                    "SCADALGERIA session is not authenticated"
-                );
+    private static void rememberResult(CommandResult result) {
+        synchronized (CACHED_RESULTS) {
+            CACHED_RESULTS.put(result.commandId(), result);
+        }
+    }
+
+
+    // ========================================================================
+    // STEP 5 OF 9 — TLS + MQTT 3.1.1 SESSION SETTINGS
+    //
+    //   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
+    //   TLS 1.2+ trusting ONLY the copied CA (loaded from memory), host name verified
+    //   username = copied mqtt.username, password = API-key secret
+    //
+    // The CA PEM is parsed in memory into a KeyStore that holds nothing else, so
+    // the JDK "cacerts" store is not used. Paho enables HTTPS-style host name
+    // verification on the TLS socket. Current JDKs disable TLS 1.0/1.1 by default
+    // (jdk.tls.disabledAlgorithms), so only TLS 1.2 and 1.3 are negotiated.
+    // There is no plaintext fallback and no "insecure" switch.
+    // ========================================================================
+
+    private static MqttAsyncClient mqttClient;
+    private static MqttConnectOptions connectOptions;
+
+    private static SSLContext createTlsContext(String caPem) throws Exception {
+        KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        trustStore.load(null, null);
+        trustStore.setCertificateEntry("scadalgeria-ca", CertificateFactory.getInstance("X.509")
+            .generateCertificate(new ByteArrayInputStream(caPem.getBytes(StandardCharsets.US_ASCII))));
+
+        TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trust.init(trustStore);
+
+        SSLContext tls = SSLContext.getInstance("TLS");
+        tls.init(null, trust.getTrustManagers(), new SecureRandom());
+        return tls;
+    }
+
+    private static void createMqttSession() throws Exception {
+        connectOptions = new MqttConnectOptions();
+        connectOptions.setMqttVersion(MqttConnectOptions.MQTT_VERSION_3_1_1);
+        connectOptions.setCleanSession(true);
+        connectOptions.setKeepAliveInterval(60);
+        connectOptions.setConnectionTimeout(15);
+        connectOptions.setAutomaticReconnect(false); // STEP 9 owns reconnects (backoff + jitter)
+        connectOptions.setUserName(config.username());
+        connectOptions.setPassword(apiKeySecret.toCharArray());
+        connectOptions.setSocketFactory(createTlsContext(config.caCertificatePem()).getSocketFactory());
+        connectOptions.setHttpsHostnameVerificationEnabled(true);
+
+        // MemoryPersistence: CleanSession=true needs no on-disk QoS store.
+        mqttClient = new MqttAsyncClient("ssl://" + config.host() + ":" + config.port(), clientId, new MemoryPersistence());
+    }
+
+
+    // ========================================================================
+    // STEP 6 OF 9 — MESSAGEPACK PACKET v2 CODEC
+    //
+    //   Packet        = [ 2, Sequence:uint64, TransmitTimestampUnixMs:uint64, Body ]
+    //   TagFrameBatch = [ Frames, TraceId|nil, 1 ]
+    //   TagFrame      = [ Address, ValNum|nil, ValStr|nil, TsUnixMs, Quality ]
+    //   Command       = [ Id, TagAddress, Value, Timestamp(ext -1), Expiry,
+    //                     LeasedUntil|nil, TraceId|nil, RequiresConfirmation,
+    //                     Confirmed, 2 ]
+    //   CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]
+    //
+    // Body is a nested native MessagePack value, never a byte string. ONE reused
+    // MessageBufferPacker encodes every outgoing packet; PUBLISH_LOCK serializes
+    // sequence + encode + publish so packets leave in sequence order. Paho keeps
+    // the payload array until PUBACK (QoS 1 retransmission), so each publish gets
+    // its own exact-size byte[] from toByteArray(). Commands are read field by
+    // field with a MessageUnpacker; unknown fields are skipped.
+    // ========================================================================
+
+    private static final int PACKET_VERSION = 2;
+    private static final int MAX_PACKET_BYTES = 1_048_576;
+    private static final int QUALITY_GOOD = 192;
+    private static final byte[] INPUT_TAG_UTF8 = INPUT_TAG_ADDRESS.getBytes(StandardCharsets.UTF_8);
+    private static final String APPLIED_ZERO = "{\"appliedValue\":0}";
+    private static final String APPLIED_ONE = "{\"appliedValue\":1}";
+
+    private static final Object PUBLISH_LOCK = new Object();
+    private static final MessageBufferPacker PACKER = MessagePack.newDefaultBufferPacker();
+
+    private static void packPacketHeader() throws IOException {
+        PACKER.clear();
+        PACKER.packArrayHeader(4);
+        PACKER.packInt(PACKET_VERSION);
+        PACKER.packLong(nextSequence());
+        PACKER.packLong(System.currentTimeMillis());
+    }
+
+    private static IMqttDeliveryToken publishTelemetry(int inputValue) throws IOException, MqttException {
+        synchronized (PUBLISH_LOCK) {
+            packPacketHeader();
+            PACKER.packArrayHeader(3);                     // TagFrameBatch
+            PACKER.packArrayHeader(1);                     //   Frames
+            PACKER.packArrayHeader(5);                     //     TagFrame
+            PACKER.packRawStringHeader(INPUT_TAG_UTF8.length);
+            PACKER.writePayload(INPUT_TAG_UTF8);           //       Address (pre-encoded UTF-8)
+            PACKER.packDouble(inputValue);                 //       ValNum: always float64 (0xcb)
+            PACKER.packNil();                              //       ValStr
+            PACKER.packInt(0);                             //       TsUnixMs = 0 -> platform stamps
+            PACKER.packInt(QUALITY_GOOD);                  //       Quality
+            PACKER.packNil();                              //   TraceId
+            PACKER.packInt(1);                             //   SchemaVersion
+            return mqttClient.publish(config.telemetryTopic(), PACKER.toByteArray(), 1, false);
+        }
+    }
+
+    private static IMqttDeliveryToken publishResult(CommandResult result) throws IOException, MqttException {
+        synchronized (PUBLISH_LOCK) {
+            packPacketHeader();
+            PACKER.packArrayHeader(5);                     // CommandResult
+            PACKER.packString(result.commandId());
+            PACKER.packBoolean(result.success());
+            packNullableString(result.errorMessage());
+            packNullableString(result.data());
+            PACKER.packInt(1);                             // SchemaVersion
+            return mqttClient.publish(config.resultsTopic(), PACKER.toByteArray(), 1, false);
+        }
+    }
+
+    private static void packNullableString(String value) throws IOException {
+        if (value == null) PACKER.packNil();
+        else PACKER.packString(value);
+    }
+
+    /** Only the fields the example validates; filled by decodeCommand. */
+    private static final class DecodedCommand {
+        int fieldCount;
+        String id;
+        String tagAddress;
+        int outputBit = -1;
+        Long expiry;
+        boolean requiresConfirmation;
+        boolean confirmed;
+        Long schemaVersion;
+    }
+
+    /** Reads any MessagePack integer; uint64 values above Long.MAX_VALUE saturate. */
+    private static long readInteger(MessageUnpacker unpacker) throws IOException {
+        if (unpacker.getNextFormat() == MessageFormat.UINT64) {
+            var unsigned = unpacker.unpackBigInteger();
+            return unsigned.bitLength() > 63 ? Long.MAX_VALUE : unsigned.longValue();
+        }
+        return unpacker.unpackLong();
+    }
+
+    /** Type of the next value, or null at the end or on the reserved 0xc1 byte. */
+    private static ValueType nextType(MessageUnpacker unpacker) throws IOException {
+        if (!unpacker.hasNext()) return null;
+        MessageFormat format = unpacker.getNextFormat();
+        return format == MessageFormat.NEVER_USED ? null : format.getValueType();
+    }
+
+    /** Command Value -> 0 / 1, or -1 when it is not true/false or numeric 0/1. */
+    private static int readOutputBit(MessageUnpacker unpacker) throws IOException {
+        ValueType type = nextType(unpacker);
+        if (type == null) throw new IOException("Malformed command value");
+        switch (type) {
+            case BOOLEAN:
+                return unpacker.unpackBoolean() ? 1 : 0;
+            case INTEGER: {
+                long integer = readInteger(unpacker);
+                return integer == 0 || integer == 1 ? (int) integer : -1;
+            }
+            case FLOAT: {
+                double number = unpacker.unpackDouble();
+                return number == 0 ? 0 : number == 1 ? 1 : -1;
+            }
+            default:
+                unpacker.skipValue(); // string, nil, ...: not a valid output value
+                return -1;
+        }
+    }
+
+    private static DecodedCommand decodeCommand(byte[] payload) throws IOException {
+        if (payload.length == 0 || payload.length > MAX_PACKET_BYTES)
+            throw new IOException("Command packet is empty or too large");
+
+        try (MessageUnpacker unpacker = MessagePack.newDefaultUnpacker(payload)) {
+            if (nextType(unpacker) != ValueType.ARRAY || unpacker.unpackArrayHeader() != 4
+                || nextType(unpacker) != ValueType.INTEGER || readInteger(unpacker) != PACKET_VERSION
+                || nextType(unpacker) != ValueType.INTEGER || readInteger(unpacker) <= 0
+                || nextType(unpacker) != ValueType.INTEGER || readInteger(unpacker) <= 0
+                || nextType(unpacker) != ValueType.ARRAY)
+                throw new IOException("Unsupported command packet");
+
+            DecodedCommand command = new DecodedCommand();
+            command.fieldCount = unpacker.unpackArrayHeader();
+            for (int field = 0; field < command.fieldCount; field++) {
+                ValueType type = nextType(unpacker);
+                if (field == 0 && type == ValueType.STRING) command.id = unpacker.unpackString();
+                else if (field == 1 && type == ValueType.STRING) command.tagAddress = unpacker.unpackString();
+                else if (field == 2) command.outputBit = readOutputBit(unpacker);
+                else if (field == 4 && type == ValueType.INTEGER) command.expiry = readInteger(unpacker);
+                else if (field == 7 && type == ValueType.BOOLEAN) command.requiresConfirmation = unpacker.unpackBoolean();
+                else if (field == 8 && type == ValueType.BOOLEAN) command.confirmed = unpacker.unpackBoolean();
+                else if (field == 9 && type == ValueType.INTEGER) command.schemaVersion = readInteger(unpacker);
+                // Timestamp (ext -1), LeasedUntil, TraceId and unexpected types are skipped.
+                else unpacker.skipValue();
             }
 
-            return Arrays.copyOf(
-                sessionKey,
-                sessionKey.length
-            );
+            if (unpacker.hasNext())
+                throw new IOException("Unexpected bytes after the command packet");
+            return command;
         }
-    }
-
-    private static void clearAuthenticatedSession() {
-        synchronized (SESSION_LOCK) {
-            sessionKey = null;
-        }
-
-        authenticated = false;
-    }
-
-    private static byte[] hmacSha256(
-        byte[] key,
-        byte[] message
-    ) throws Exception {
-        Mac mac = Mac.getInstance("HmacSHA256");
-
-        mac.init(
-            new SecretKeySpec(
-                key,
-                "HmacSHA256"
-            )
-        );
-
-        return mac.doFinal(message);
-    }
-
-    private static byte[] deriveSessionKey(
-        byte[] serverNonce,
-        byte[] clientNonce
-    ) throws Exception {
-        // RFC 5869 HKDF with SHA-256.
-        // We need exactly one 32-byte expansion block.
-        byte[] tokenBytes = API_KEY_TOKEN.getBytes(
-            StandardCharsets.UTF_8
-        );
-
-        byte[] salt = concatenate(
-            serverNonce,
-            clientNonce
-        );
-
-        byte[] pseudoRandomKey = hmacSha256(
-            salt,
-            tokenBytes
-        );
-
-        byte[] info = "SCADA-ENC-v1".getBytes(
-            StandardCharsets.UTF_8
-        );
-
-        byte[] expandInput = Arrays.copyOf(
-            info,
-            info.length + 1
-        );
-
-        // HKDF block counter T(1).
-        expandInput[expandInput.length - 1] = 1;
-
-        return hmacSha256(
-            pseudoRandomKey,
-            expandInput
-        );
-    }
-
-    private static byte[] buildAuthenticationProof(
-        byte[] serverNonce,
-        byte[] clientNonce
-    ) throws Exception {
-        byte[] proofMessage = concatenate(
-            serverNonce,
-            clientNonce,
-            CLIENT_ID.getBytes(StandardCharsets.UTF_8)
-        );
-
-        return hmacSha256(
-            API_KEY_TOKEN.getBytes(StandardCharsets.UTF_8),
-            proofMessage
-        );
-    }
-
-    private static void authenticateWithScadalgeria(
-        byte[] challengePayload
-    ) throws Exception {
-        byte[] serverNonce;
-        long expiresAtUnixMs;
-
-        try (MessageUnpacker unpacker =
-                 MessagePack.newDefaultUnpacker(challengePayload)) {
-
-            int fieldCount = unpacker.unpackArrayHeader();
-
-            if (fieldCount != 2) {
-                throw new SecurityException(
-                    "MqttAuthChallengeDto must contain exactly 2 fields"
-                );
-            }
-
-            int nonceLength = unpacker.unpackBinaryHeader();
-            serverNonce = unpacker.readPayload(nonceLength);
-
-            expiresAtUnixMs = unpacker.unpackLong();
-        }
-
-        if (serverNonce.length != 16) {
-            throw new SecurityException(
-                "Authentication ServerNonce must be 16 bytes"
-            );
-        }
-
-        if (currentUnixMilliseconds() >= expiresAtUnixMs) {
-            throw new SecurityException(
-                "SCADALGERIA authentication challenge expired"
-            );
-        }
-
-        byte[] clientNonce = new byte[16];
-        RANDOM.nextBytes(clientNonce);
-
-        byte[] authenticationProof = buildAuthenticationProof(
-            serverNonce,
-            clientNonce
-        );
-
-        byte[] newSessionKey = deriveSessionKey(
-            serverNonce,
-            clientNonce
-        );
-
-        byte[] authResponse;
-
-        try (MessageBufferPacker packer =
-                 MessagePack.newDefaultBufferPacker()) {
-
-            // MqttAuthResponseDto:
-            //
-            //   [0] ClientNonce byte[16]
-            //   [1] Auth        byte[32]
-            packer.packArrayHeader(2);
-
-            packer.packBinaryHeader(clientNonce.length);
-            packer.writePayload(clientNonce);
-
-            packer.packBinaryHeader(authenticationProof.length);
-            packer.writePayload(authenticationProof);
-
-            authResponse = packer.toByteArray();
-        }
-
-        setSessionKey(newSessionKey);
-
-        mqttClient.publish(
-            AUTH_RESPONSE_TOPIC,
-            authResponse,
-            1,
-            false
-        );
-
-        // There is no separate custom AUTH_OK packet. For this bidirectional
-        // example, a successful exact post-auth command subscription is the
-        // promotion gate.
-        IMqttToken commandSubscription = mqttClient.subscribeWithResponse(
-            COMMAND_TOPIC,
-            1
-        );
-
-        int[] grantedCommandQos = commandSubscription.getGrantedQos();
-
-        if (
-            grantedCommandQos.length != 1
-            || grantedCommandQos[0] != 1
-        ) {
-            clearAuthenticatedSession();
-
-            throw new SecurityException(
-                "The broker did not grant the exact command subscription at QoS 1"
-            );
-        }
-
-        authenticated = true;
-
-        System.out.println(
-            "SCADALGERIA session authenticated; telemetry and commands are enabled"
-        );
     }
 
 
     // ========================================================================
-    // STEP 6 OF 9 — MESSAGEPACK DTOs AND AES-256-GCM ENVELOPE
+    // STEP 7 OF 9 — TELEMETRY: ON CHANGE + HEARTBEAT + TOKEN BUCKET
     //
-    // AesGcmEnvelopeDto:
-    //
-    //   [ KeyId, Nonce, Ciphertext, GcmTag, Seq, TsUnixMs ]
-    //
-    // Nonce: 12 fresh random bytes per envelope.
-    // GCM tag: 16 bytes.
-    // AAD: UInt64BE(Seq) || UInt64BE(TsUnixMs).
+    // di.input1 is sent when it changes and re-sent every heartbeatTimeoutSeconds/2
+    // so the connection stays online. The token bucket enforces the copied
+    // sustainedBatchesPerSecond / burstCapacity. When no token is available only
+    // a "pending" flag is kept: the latest value wins, nothing queues.
+    // TsUnixMs = 0 asks the platform to stamp the capture time.
+    // Only the main loop (STEP 9) touches this state.
     // ========================================================================
 
-    private static byte[] buildEnvelopeAad(
-        long sequence,
-        long timestampMs
-    ) {
-        return ByteBuffer
-            .allocate(16)
-            .order(ByteOrder.BIG_ENDIAN)
-            .putLong(sequence)
-            .putLong(timestampMs)
-            .array();
+    private static double bucketTokens;
+    private static long bucketUpdatedNanos;
+
+    private static boolean takeTelemetryToken() {
+        long now = System.nanoTime();
+        double elapsedSeconds = (now - bucketUpdatedNanos) / 1e9;
+        bucketTokens = Math.min(config.burstCapacity(), bucketTokens + elapsedSeconds * config.batchesPerSecond());
+        bucketUpdatedNanos = now;
+        if (bucketTokens >= 1.0) {
+            bucketTokens -= 1.0;
+            return true;
+        }
+        return false;
     }
 
-    private static byte[] encryptScadalgeriaPayload(
-        byte[] innerMessage
-    ) throws Exception {
-        byte[] encryptionKey = requireSessionKey();
-
-        long sequence = STATE.reserveNextSequence();
-        long timestampMs = currentUnixMilliseconds();
-
-        byte[] nonce = new byte[12];
-        RANDOM.nextBytes(nonce);
-
-        Cipher cipher = Cipher.getInstance(
-            "AES/GCM/NoPadding"
-        );
-
-        cipher.init(
-            Cipher.ENCRYPT_MODE,
-            new SecretKeySpec(
-                encryptionKey,
-                "AES"
-            ),
-            new GCMParameterSpec(
-                128,
-                nonce
-            )
-        );
-
-        cipher.updateAAD(
-            buildEnvelopeAad(
-                sequence,
-                timestampMs
-            )
-        );
-
-        byte[] ciphertextAndTag = cipher.doFinal(
-            innerMessage
-        );
-
-        int ciphertextLength = ciphertextAndTag.length - 16;
-
-        byte[] ciphertext = Arrays.copyOf(
-            ciphertextAndTag,
-            ciphertextLength
-        );
-
-        byte[] gcmTag = Arrays.copyOfRange(
-            ciphertextAndTag,
-            ciphertextLength,
-            ciphertextAndTag.length
-        );
-
-        try (MessageBufferPacker packer =
-                 MessagePack.newDefaultBufferPacker()) {
-
-            packer.packArrayHeader(6);
-            packer.packString(API_KEY_ID);
-
-            packer.packBinaryHeader(nonce.length);
-            packer.writePayload(nonce);
-
-            packer.packBinaryHeader(ciphertext.length);
-            packer.writePayload(ciphertext);
-
-            packer.packBinaryHeader(gcmTag.length);
-            packer.writePayload(gcmTag);
-
-            packer.packLong(sequence);
-            packer.packLong(timestampMs);
-
-            return packer.toByteArray();
-        }
-    }
-
-    private static byte[] decryptScadalgeriaPayload(
-        byte[] envelopePayload
-    ) throws Exception {
-        String keyId;
-        byte[] nonce;
-        byte[] ciphertext;
-        byte[] gcmTag;
-        long sequence;
-        long timestampMs;
-
-        try (MessageUnpacker unpacker =
-                 MessagePack.newDefaultUnpacker(envelopePayload)) {
-
-            if (unpacker.unpackArrayHeader() != 6) {
-                throw new SecurityException(
-                    "AesGcmEnvelopeDto must contain exactly 6 fields"
-                );
-            }
-
-            keyId = unpacker.unpackString();
-
-            nonce = unpacker.readPayload(
-                unpacker.unpackBinaryHeader()
-            );
-
-            ciphertext = unpacker.readPayload(
-                unpacker.unpackBinaryHeader()
-            );
-
-            gcmTag = unpacker.readPayload(
-                unpacker.unpackBinaryHeader()
-            );
-
-            sequence = unpacker.unpackLong();
-            timestampMs = unpacker.unpackLong();
-        }
-
-        if (!API_KEY_ID.equals(keyId)) {
-            throw new SecurityException(
-                "Encrypted envelope KeyId does not match this credential"
-            );
-        }
-
-        if (nonce.length != 12) {
-            throw new SecurityException(
-                "Encrypted envelope nonce must be 12 bytes"
-            );
-        }
-
-        if (gcmTag.length != 16) {
-            throw new SecurityException(
-                "Encrypted envelope GCM tag must be 16 bytes"
-            );
-        }
-
-        Cipher cipher = Cipher.getInstance(
-            "AES/GCM/NoPadding"
-        );
-
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            new SecretKeySpec(
-                requireSessionKey(),
-                "AES"
-            ),
-            new GCMParameterSpec(
-                128,
-                nonce
-            )
-        );
-
-        cipher.updateAAD(
-            buildEnvelopeAad(
-                sequence,
-                timestampMs
-            )
-        );
-
-        return cipher.doFinal(
-            concatenate(
-                ciphertext,
-                gcmTag
-            )
-        );
-    }
-
-    private static void publishEncryptedMessage(
-        String topic,
-        byte[] innerMessage
-    ) throws Exception {
-        byte[] encryptedPayload = encryptScadalgeriaPayload(
-            innerMessage
-        );
-
-        mqttClient.publish(
-            topic,
-            encryptedPayload,
-            1,
-            false
-        );
+    private static void publishDigitalInput(int inputValue) throws IOException, MqttException {
+        publishTelemetry(inputValue);
+        System.out.println("Telemetry sent: " + INPUT_TAG_ADDRESS + "=" + inputValue);
     }
 
 
     // ========================================================================
-    // STEP 7 OF 9 — MQTT HELPERS, AUTHENTICATION, AND TELEMETRY
+    // STEP 8 OF 9 — COMMAND VALIDATION, ACTUATION, AND RESULT
     //
-    // TagFrameDto:
-    //
-    //   [ "di.input1", ValNum, null, 0, 192 ]
-    //
-    // TagFrameBatchDto:
-    //
-    //   [ [TagFrameDto], null, 1 ]
+    // Order: decode → dedupe by Id (cached result re-sent with a new sequence,
+    // no actuation) → validate (field count, schema, address, expiry,
+    // confirmation, value) → actuate → cache → publish result.
     // ========================================================================
 
-    private static byte[] buildDigitalInputTelemetry(
-        int inputValue
-    ) throws Exception {
-        try (MessageBufferPacker packer =
-                 MessagePack.newDefaultBufferPacker()) {
-
-            packer.packArrayHeader(3);
-
-            // Frames
-            packer.packArrayHeader(1);
-
-            // TagFrameDto
-            packer.packArrayHeader(5);
-            packer.packString(INPUT_TAG_ADDRESS);
-            packer.packDouble(inputValue);
-            packer.packNil();
-            packer.packLong(0);
-            packer.packInt(192);
-
-            // TraceId
-            packer.packNil();
-
-            // SchemaVersion
-            packer.packInt(1);
-
-            return packer.toByteArray();
-        }
+    private static String validateCommand(DecodedCommand command) {
+        if (command.fieldCount != 10)
+            return "Command must contain exactly 10 fields";
+        if (command.schemaVersion == null || command.schemaVersion != 2)
+            return "Unsupported command schema version " + (command.schemaVersion == null ? "(missing)" : command.schemaVersion);
+        if (!OUTPUT_TAG_ADDRESS.equals(command.tagAddress))
+            return "Unsupported command address: " + (command.tagAddress == null ? "(not a string)" : command.tagAddress);
+        if (command.expiry == null || command.expiry <= System.currentTimeMillis() / 1000)
+            return "Command expired";
+        if (command.requiresConfirmation && !command.confirmed)
+            return "Command requires operator confirmation";
+        if (command.outputBit != 0 && command.outputBit != 1)
+            return OUTPUT_TAG_ADDRESS + " accepts only 0 or 1";
+        return null;
     }
 
-    private static void publishDigitalInputTelemetry()
-        throws Exception {
+    private static CommandResult executeCommand(DecodedCommand command) {
+        String error = validateCommand(command);
+        if (error != null) {
+            System.out.println("Command rejected: " + error);
+            return new CommandResult(command.id, false, error.length() <= 256 ? error : error.substring(0, 256), null);
+        }
 
-        int inputValue = readDigitalInput();
+        writeDigitalOutput(command.outputBit);
+        System.out.println("Command applied: " + OUTPUT_TAG_ADDRESS + "=" + command.outputBit);
+        return new CommandResult(command.id, true, null, command.outputBit == 1 ? APPLIED_ONE : APPLIED_ZERO);
+    }
 
-        publishEncryptedMessage(
-            TELEMETRY_TOPIC,
-            buildDigitalInputTelemetry(inputValue)
-        );
+    private static void handleCommand(byte[] payload) throws IOException, MqttException {
+        DecodedCommand command = decodeCommand(payload);
+        if (command.id == null || command.id.isEmpty() || command.id.length() > 128)
+            throw new IOException("Command without a valid Id");
 
-        System.out.println(
-            "Telemetry sent: "
-            + INPUT_TAG_ADDRESS
-            + "="
-            + inputValue
-        );
+        CommandResult cached = findCachedResult(command.id);
+        if (cached != null) {
+            System.out.println("Command redelivery " + command.id + ": re-sending cached result");
+            publishResult(cached);
+            return;
+        }
+
+        CommandResult result = executeCommand(command);
+        rememberResult(result);
+        publishResult(result);
     }
 
 
     // ========================================================================
-    // STEP 8 OF 9 — COMMAND VALIDATION, LOCAL ACTUATION, AND COMMAND RESULT
+    // STEP 9 OF 9 — MQTT LIFECYCLE, RECONNECT, AND MAIN LOOP
+    //
+    // The main loop owns the connection: connect → SUBACK check → telemetry.
+    // CONNACK 4 (bad credentials) and 5 (not authorized), or a refused command
+    // subscription, are permanent: stop instead of hammering the broker. Every
+    // other failure reconnects with exponential backoff (1 s → 60 s) and jitter.
+    // The session is ready after the commands SUBACK grants QoS 1.
+    // Paho's callback thread never blocks: publish() only queues the packet.
     // ========================================================================
 
-    private static int parseOutputBit(Value value) {
-        if (value.isBooleanValue()) {
-            return value
-                .asBooleanValue()
-                .getBoolean()
-                ? 1
-                : 0;
+    private enum SessionOutcome { READY, RETRY, STOP }
+
+    private static volatile boolean stopRequested = false;
+
+    private static final MqttCallback CALLBACK = new MqttCallback() {
+        @Override
+        public void connectionLost(Throwable cause) {
+            Throwable reason = cause.getCause() != null ? cause.getCause() : cause;
+            System.out.println("MQTT disconnected: " + reason);
         }
 
-        if (value.isIntegerValue()) {
-            int integer = value
-                .asIntegerValue()
-                .toInt();
-
-            if (integer == 0 || integer == 1) {
-                return integer;
-            }
-        }
-
-        throw new IllegalArgumentException(
-            "do.output1 accepts only 0 or 1"
-        );
-    }
-
-    private static byte[] buildCommandResult(
-        String commandId,
-        boolean success,
-        String errorMessage,
-        String data
-    ) throws Exception {
-        try (MessageBufferPacker packer =
-                 MessagePack.newDefaultBufferPacker()) {
-
-            packer.packArrayHeader(5);
-            packer.packString(commandId);
-            packer.packBoolean(success);
-
-            if (errorMessage == null) {
-                packer.packNil();
-            } else {
-                String boundedError = errorMessage.substring(
-                    0,
-                    Math.min(256, errorMessage.length())
-                );
-
-                packer.packString(boundedError);
-            }
-
-            if (data == null) {
-                packer.packNil();
-            } else {
-                packer.packString(data);
-            }
-
-            packer.packInt(1);
-
-            return packer.toByteArray();
-        }
-    }
-
-    private static void handleScadalgeriaCommand(
-        byte[] encryptedPayload
-    ) {
-        try {
-            byte[] plaintext = decryptScadalgeriaPayload(
-                encryptedPayload
-            );
-
-            String commandId;
-            String tagAddress;
-            Value commandValue;
-            long expiryEpochSeconds;
-            boolean requiresConfirmation;
-            boolean confirmed;
-            int schemaVersion;
-
-            try (MessageUnpacker unpacker =
-                     MessagePack.newDefaultUnpacker(plaintext)) {
-
-                if (unpacker.unpackArrayHeader() != 10) {
-                    throw new IllegalArgumentException(
-                        "CommandDto must contain exactly 10 fields"
-                    );
-                }
-
-                commandId = unpacker.unpackString();
-                tagAddress = unpacker.unpackString();
-                commandValue = unpacker.unpackValue();
-
-                // Timestamp is not used by this small GPIO example.
-                unpacker.skipValue();
-
-                expiryEpochSeconds = unpacker.unpackLong();
-
-                // LeasedUntil and TraceId are not used by this small example.
-                unpacker.skipValue();
-                unpacker.skipValue();
-
-                requiresConfirmation = unpacker.unpackBoolean();
-                confirmed = unpacker.unpackBoolean();
-                schemaVersion = unpacker.unpackInt();
-            }
-
-            if (commandId.isBlank()) {
-                throw new IllegalArgumentException(
-                    "Command Id must not be empty"
-                );
-            }
-
-            byte[] cachedResult = STATE.getCommandResult(
-                commandId
-            );
-
-            if (cachedResult != null) {
-                System.out.println(
-                    "Command redelivery detected: "
-                    + commandId
-                    + "; returning cached result"
-                );
-
-                publishEncryptedMessage(
-                    COMMAND_RESULT_TOPIC,
-                    cachedResult
-                );
-
-                return;
-            }
-
-            byte[] finalResult;
-
+        @Override
+        public void messageArrived(String topic, MqttMessage message) {
+            if (!config.commandsTopic().equals(topic)) return;
             try {
-                if (schemaVersion != 2) {
-                    throw new IllegalArgumentException(
-                        "Unsupported CommandDto schema version: "
-                        + schemaVersion
-                    );
-                }
-
-                if (!OUTPUT_TAG_ADDRESS.equals(tagAddress)) {
-                    throw new IllegalArgumentException(
-                        "Unsupported command address: "
-                        + tagAddress
-                    );
-                }
-
-                if (expiryEpochSeconds <= currentUnixSeconds()) {
-                    throw new IllegalArgumentException(
-                        "Command expired"
-                    );
-                }
-
-                if (requiresConfirmation && !confirmed) {
-                    throw new IllegalArgumentException(
-                        "Command requires operator confirmation"
-                    );
-                }
-
-                int outputValue = parseOutputBit(
-                    commandValue
-                );
-
-                writeDigitalOutput(
-                    outputValue
-                );
-
-                String resultData =
-                    "{\"appliedValue\":"
-                    + outputValue
-                    + "}";
-
-                finalResult = buildCommandResult(
-                    commandId,
-                    true,
-                    null,
-                    resultData
-                );
-
-                System.out.println(
-                    "Command applied: "
-                    + OUTPUT_TAG_ADDRESS
-                    + "="
-                    + outputValue
-                );
-
-            } catch (Exception commandError) {
-                finalResult = buildCommandResult(
-                    commandId,
-                    false,
-                    commandError.getMessage(),
-                    null
-                );
-
-                System.err.println(
-                    "Command rejected: "
-                    + commandError.getMessage()
-                );
+                handleCommand(message.getPayload());
+            } catch (Exception error) { // never let a malformed packet stop the client
+                System.err.println("Command packet dropped: " + error.getMessage());
             }
-
-            STATE.rememberCommandResult(
-                commandId,
-                finalResult
-            );
-
-            publishEncryptedMessage(
-                COMMAND_RESULT_TOPIC,
-                finalResult
-            );
-
-        } catch (Exception protocolError) {
-            System.err.println(
-                "SCADALGERIA protocol error: "
-                + protocolError.getMessage()
-            );
-        }
-    }
-
-
-    // ========================================================================
-    // STEP 9 OF 9 — MQTT 3.1.1 LIFECYCLE, RECONNECT, AND MAIN LOOP
-    //
-    // Paho is forced to MQTT 3.1.1 and CleanSession=true.
-    // Automatic reconnect is enabled, but every connectComplete callback clears
-    // the old app-layer session and starts again from authChallenge.
-    // ========================================================================
-
-    private static void subscribeForAuthentication()
-        throws Exception {
-
-        clearAuthenticatedSession();
-
-        IMqttToken challengeSubscription = mqttClient.subscribeWithResponse(
-            AUTH_CHALLENGE_TOPIC,
-            1,
-            (topic, message) -> {
-                try {
-                    authenticateWithScadalgeria(
-                        message.getPayload()
-                    );
-                } catch (Exception error) {
-                    System.err.println(
-                        "Authentication failed: "
-                        + error.getMessage()
-                    );
-
-                    clearAuthenticatedSession();
-                }
-            }
-        );
-
-        int[] grantedChallengeQos = challengeSubscription.getGrantedQos();
-
-        if (
-            grantedChallengeQos.length != 1
-            || grantedChallengeQos[0] != 1
-        ) {
-            throw new SecurityException(
-                "Auth challenge subscription was not granted at QoS 1"
-            );
         }
 
-        System.out.println(
-            "MQTT connected; waiting for a fresh SCADALGERIA challenge"
-        );
+        @Override
+        public void deliveryComplete(IMqttDeliveryToken token) {
+        }
+    };
+
+    private static SessionOutcome connectSession() {
+        try {
+            mqttClient.connect(connectOptions).waitForCompletion();
+        } catch (MqttException error) {
+            Throwable reason = error.getCause() != null ? error.getCause() : error;
+            System.err.println("MQTT CONNECT failed (" + error.getReasonCode() + "): " + reason.getMessage());
+            int code = error.getReasonCode();
+            if (code == MqttException.REASON_CODE_FAILED_AUTHENTICATION || code == MqttException.REASON_CODE_NOT_AUTHORIZED) {
+                System.err.println("Check the API-key secret, its scopes and its connection binding");
+                return SessionOutcome.STOP;
+            }
+            return SessionOutcome.RETRY;
+        }
+
+        System.out.println("MQTTS connected as " + clientId + "; subscribing to commands");
+        try {
+            IMqttToken suback = mqttClient.subscribe(config.commandsTopic(), 1);
+            suback.waitForCompletion();
+            int[] granted = suback.getGrantedQos();
+            if (granted == null || granted.length != 1 || granted[0] != 1) {
+                System.err.println("Command subscription refused (does the API key have the 'Read commands' scope?)");
+                return SessionOutcome.STOP;
+            }
+        } catch (MqttException error) {
+            if (error.getReasonCode() == MqttException.REASON_CODE_SUBSCRIBE_FAILED) {
+                System.err.println("Command subscription refused (does the API key have the 'Read commands' scope?)");
+                return SessionOutcome.STOP;
+            }
+            System.err.println("Subscribe failed: " + error.getMessage());
+            return SessionOutcome.RETRY;
+        }
+
+        System.out.println("Session ready: telemetry and commands enabled");
+        return SessionOutcome.READY;
     }
 
-    public static void main(String[] args)
-        throws Exception {
+    public static void main(String[] args) throws Exception {
+        config = loadConfiguration();
+        apiKeySecret = requiredSecret("SCADALGERIA_API_KEY");
+
+        // One cryptographically random ClientId per running process; reused on reconnect.
+        byte[] random = new byte[8];
+        new SecureRandom().nextBytes(random);
+        clientId = "scada-" + HexFormat.of().formatHex(random);
 
         initializeDigitalIo();
+        createMqttSession();
+        mqttClient.setCallback(CALLBACK);
 
-        String brokerUri =
-            "tcp://"
-            + MQTT_HOST
-            + ":"
-            + MQTT_PORT;
+        Thread mainThread = Thread.currentThread();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            stopRequested = true;
+            mainThread.interrupt();
+            try { mainThread.join(5_000); } catch (InterruptedException ignored) { }
+        }));
 
-        mqttClient = new MqttClient(
-            brokerUri,
-            CLIENT_ID
-        );
+        bucketTokens = config.burstCapacity();
+        bucketUpdatedNanos = System.nanoTime();
+        long heartbeatNanos = config.heartbeatSeconds() * 1_000_000_000L / 2;
 
-        mqttClient.setCallback(
-            new MqttCallbackExtended() {
-                @Override
-                public void connectComplete(
-                    boolean reconnect,
-                    String serverURI
-                ) {
+        double backoffSeconds = 1.0;
+        int lastSentValue = -1;
+        long nextHeartbeat = System.nanoTime();
+        boolean pending = false;
+
+        try {
+            while (!stopRequested) {
+                if (!mqttClient.isConnected()) {
+                    lastSentValue = -1; // re-send after every new session
+                    SessionOutcome outcome = connectSession();
+                    if (outcome == SessionOutcome.STOP) break;
+                    if (outcome == SessionOutcome.RETRY) {
+                        if (mqttClient.isConnected()) mqttClient.disconnect().waitForCompletion();
+                        double delay = backoffSeconds + ThreadLocalRandom.current().nextDouble() * backoffSeconds / 2;
+                        System.out.printf("Retrying in %.0f s%n", delay);
+                        Thread.sleep((long) (delay * 1000));
+                        backoffSeconds = Math.min(backoffSeconds * 2, 60);
+                        continue;
+                    }
+                    backoffSeconds = 1.0;
+                }
+
+                int inputValue = readDigitalInput();
+                long now = System.nanoTime();
+                if (inputValue != lastSentValue || now - nextHeartbeat >= 0) pending = true;
+                if (pending && takeTelemetryToken()) {
                     try {
-                        subscribeForAuthentication();
-                    } catch (Exception error) {
-                        System.err.println(
-                            "Unable to start authentication: "
-                            + error.getMessage()
-                        );
+                        publishDigitalInput(inputValue);
+                        lastSentValue = inputValue;
+                        pending = false;
+                        nextHeartbeat = now + heartbeatNanos;
+                    } catch (MqttException | IOException error) {
+                        System.err.println("Telemetry publish failed: " + error.getMessage());
                     }
                 }
 
-                @Override
-                public void connectionLost(Throwable cause) {
-                    clearAuthenticatedSession();
-
-                    System.err.println(
-                        "MQTT connection lost; the next connection must re-authenticate"
-                    );
-                }
-
-                @Override
-                public void messageArrived(
-                    String topic,
-                    MqttMessage message
-                ) {
-                    if (
-                        COMMAND_TOPIC.equals(topic)
-                        && authenticated
-                    ) {
-                        handleScadalgeriaCommand(
-                            message.getPayload()
-                        );
-                    }
-                }
-
-                @Override
-                public void deliveryComplete(
-                    IMqttDeliveryToken token
-                ) {
-                    // No application action is required here.
-                    // PUBACK is transport progress, not semantic platform acceptance.
-                }
+                Thread.sleep(50); // 20 Hz input sampling; telemetry is still policy-limited
             }
-        );
-
-        MqttConnectOptions connectOptions =
-            new MqttConnectOptions();
-
-        connectOptions.setMqttVersion(
-            MqttConnectOptions.MQTT_VERSION_3_1_1
-        );
-
-        connectOptions.setCleanSession(true);
-        connectOptions.setAutomaticReconnect(true);
-        connectOptions.setUserName(MQTT_USERNAME);
-
-        // The Direct Firmware API token is not an MQTT password.
-        connectOptions.setPassword(new char[0]);
-
-        mqttClient.connect(connectOptions);
-
-        long authenticationDeadline =
-            System.currentTimeMillis()
-            + 20_000L;
-
-        while (
-            !authenticated
-            && System.currentTimeMillis() < authenticationDeadline
-        ) {
-            Thread.sleep(25L);
-        }
-
-        if (!authenticated) {
-            throw new IllegalStateException(
-                "SCADALGERIA authentication was not promoted within 20 seconds"
-            );
-        }
-
-        while (true) {
-            if (!authenticated) {
-                Thread.sleep(250L);
-                continue;
-            }
-
-            publishDigitalInputTelemetry();
-
-            // One second is only the example cadence. The production client
-            // must obey the copied configuration telemetryPolicy.
-            Thread.sleep(1_000L);
-        }
-    }
-
-
-    // ========================================================================
-    // SMALL SUPPORT HELPERS
-    // ========================================================================
-
-    private static byte[] concatenate(byte[]... arrays) {
-        int totalLength = 0;
-
-        for (byte[] array : arrays) {
-            totalLength += array.length;
-        }
-
-        byte[] result = new byte[totalLength];
-        int offset = 0;
-
-        for (byte[] array : arrays) {
-            System.arraycopy(
-                array,
-                0,
-                result,
-                offset,
-                array.length
-            );
-
-            offset += array.length;
-        }
-
-        return result;
-    }
-
-    private static final class DeviceStateStore {
-        private final Path path;
-        private final Properties properties = new Properties();
-
-        DeviceStateStore(Path path) {
-            this.path = path;
-
+        } catch (InterruptedException stopping) {
+            // shutdown hook (Ctrl+C / SIGTERM)
+        } finally {
             try {
-                if (Files.exists(path)) {
-                    try (InputStream inputStream = Files.newInputStream(path)) {
-                        properties.load(inputStream);
-                    }
-                }
-            } catch (Exception error) {
-                throw new RuntimeException(
-                    "Unable to load durable SCADALGERIA state",
-                    error
-                );
+                if (mqttClient.isConnected()) mqttClient.disconnect().waitForCompletion(2_000);
+                mqttClient.close();
+            } catch (MqttException ignored) {
             }
-        }
-
-        synchronized long reserveNextSequence() {
-            long current = Long.parseUnsignedLong(
-                properties.getProperty(
-                    "seq",
-                    "0"
-                )
-            );
-
-            long next = current + 1;
-
-            properties.setProperty(
-                "seq",
-                Long.toUnsignedString(next)
-            );
-
-            save();
-
-            return next;
-        }
-
-        synchronized byte[] getCommandResult(String commandId)
-            throws Exception {
-
-            String encoded = properties.getProperty(
-                commandResultKey(commandId)
-            );
-
-            if (encoded == null) {
-                return null;
-            }
-
-            return Base64
-                .getDecoder()
-                .decode(encoded);
-        }
-
-        synchronized void rememberCommandResult(
-            String commandId,
-            byte[] commandResult
-        ) throws Exception {
-
-            properties.setProperty(
-                commandResultKey(commandId),
-                Base64
-                    .getEncoder()
-                    .encodeToString(commandResult)
-            );
-
-            long resultCount = properties
-                .stringPropertyNames()
-                .stream()
-                .filter(name -> name.startsWith("result."))
-                .count();
-
-            if (resultCount > 64) {
-                properties
-                    .stringPropertyNames()
-                    .stream()
-                    .filter(name -> name.startsWith("result."))
-                    .findFirst()
-                    .ifPresent(properties::remove);
-            }
-
-            save();
-        }
-
-        private String commandResultKey(String commandId)
-            throws Exception {
-
-            byte[] digest = MessageDigest
-                .getInstance("SHA-256")
-                .digest(
-                    commandId.getBytes(StandardCharsets.UTF_8)
-                );
-
-            return "result."
-                + Base64
-                    .getUrlEncoder()
-                    .withoutPadding()
-                    .encodeToString(digest);
-        }
-
-        private void save() {
-            try {
-                Path temporaryPath = Path.of(
-                    path.toString() + ".tmp"
-                );
-
-                try (OutputStream outputStream =
-                         Files.newOutputStream(temporaryPath)) {
-
-                    properties.store(
-                        outputStream,
-                        "SCADALGERIA durable device state"
-                    );
-                }
-
-                try {
-                    Files.move(
-                        temporaryPath,
-                        path,
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE
-                    );
-                } catch (Exception atomicMoveNotSupported) {
-                    Files.move(
-                        temporaryPath,
-                        path,
-                        StandardCopyOption.REPLACE_EXISTING
-                    );
-                }
-
-            } catch (Exception error) {
-                throw new RuntimeException(
-                    "Unable to persist SCADALGERIA durable state",
-                    error
-                );
-            }
+            shutdownDigitalIo();
         }
     }
 }

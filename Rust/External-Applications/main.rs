@@ -1,206 +1,237 @@
 // SCADALGERIA Direct Firmware example — Raspberry Pi 5 / Rust
 //
-// Complete Direct Firmware flow:
+// This single file demonstrates the complete device-side lifecycle of the
+// current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
+// packet v2):
 //
-//   BCM17 -> "di.input1" telemetry -> SCADALGERIA
-//   BCM27 <- "do.output1" command  <- SCADALGERIA
+//   1. Load the copied firmware configuration (schema v3) and the separately
+//      supplied API-key secret.
+//   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
+//      copied CA.
+//   3. Authenticate with the CONNECT password (the API-key secret).
+//   4. Subscribe to the exact commands topic at QoS 1.
+//   5. Publish the digital input on change and as a heartbeat, within the
+//      copied telemetry policy.
+//   6. Receive a digital-output command, deduplicate and validate it, apply
+//      it, and publish the command result.
+//   7. Reconnect with exponential backoff and jitter.
 //
-// This is a readable protocol excerpt, not a complete Cargo project. The
-// companion README lists the exact crate versions used by the snippet.
+// Hardware used by the snippet:
+//
+//   BCM17 -> active-low digital input -> SCADALGERIA tag "di.input1"
+//   BCM27 -> digital output          <- SCADALGERIA tag "do.output1"
+//
+// This is a protocol + GPIO reference, not a complete Cargo project. The
+// companion README lists the Cargo.toml dependencies and the build commands.
 
 
 // ============================================================================
 // STEP 1 OF 9 — IMPORTS AND TARGET NOTES
+//
+//   rumqttc     -> MQTT 3.1.1 (v4 packets) over TLS with rustls
+//   rmp         -> MessagePack encode/decode functions (no value tree)
+//   serde_json  -> read the copied configuration once at startup
+//   rand        -> CSPRNG for the ClientId and reconnect jitter
+//   rppal       -> Raspberry Pi GPIO
 // ============================================================================
 
-use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
-    Aes256Gcm,
-    Nonce,
-};
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
-use rand::RngCore;
-use rmpv::{
-    decode::read_value,
-    encode::write_value,
-    Value,
-};
-use rumqttc::{
-    mqttbytes::v4::SubscribeReasonCode,
-    Client,
-    Event,
-    Incoming,
-    MqttOptions,
-    QoS,
-    RecvTimeoutError,
+use rmp::{
+    Marker,
+    decode::{self as mp_decode},
+    encode as mp_encode,
 };
 use rppal::gpio::{
     Gpio,
     InputPin,
     OutputPin,
 };
-use serde_json::Value as JsonValue;
-use sha2::{
-    Digest,
-    Sha256,
+use rumqttc::{
+    Client,
+    ConnectReturnCode,
+    ConnectionError,
+    Event,
+    Incoming,
+    MqttOptions,
+    QoS,
+    RecvTimeoutError,
+    SubscribeReasonCode,
+    TlsConfiguration,
+    Transport,
 };
+use serde_json::Value as JsonValue;
 use std::{
+    collections::{HashMap, VecDeque},
     env,
     error::Error,
+    fmt,
     fs,
-    io::Cursor,
-    path::{Path, PathBuf},
-    sync::LazyLock,
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-
-type HmacSha256 = Hmac<Sha256>;
 type AnyError = Box<dyn Error + Send + Sync>;
 
 
 // ============================================================================
-// STEP 2 OF 9 — CONNECTION COPY JSON + API KEY SECRET
+// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
 //
-// Save Connection → Copy firmware configuration → Copy JSON as
-// `scadalgeria-connection.json`. Supply SCADALGERIA_API_KEY separately.
+//   Connections → your connection → Copy firmware configuration → Download JSON
+//   saves the non-secret "scadalgeria-firmware.json":
+//
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.topics.telemetry / commands / commandResults
+//       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
+//                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
+//       tags[] = { address, dataType, direction [, sourceAddress] }
+//
+// The API-key secret is never in that file. It is the MQTT CONNECT password
+// and comes from the SCADALGERIA_API_KEY environment variable.
 // ============================================================================
 
-#[derive(Debug)]
-struct Configuration {
-    host: &'static str,
-    port: u16,
-    client_id: &'static str,
-    mqtt_username: &'static str,
-    api_key_id: &'static str,
-    api_key_token: &'static str,
-    auth_challenge_topic: &'static str,
-    auth_response_topic: &'static str,
-    telemetry_topic: &'static str,
-    commands_topic: &'static str,
-    command_result_topic: &'static str,
-}
-
-fn leak(value: String) -> &'static str { Box::leak(value.into_boxed_str()) }
-
-fn required_secret(name: &str) -> String {
-    env::var(name).unwrap_or_else(|_| panic!("missing required secret: {name}"))
-}
-
-fn json_string<'a>(root: &'a JsonValue, pointer: &str) -> &'a str {
-    root.pointer(pointer).and_then(JsonValue::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| panic!("missing/invalid copied configuration field: {pointer}"))
-}
-
-fn json_bool(root: &JsonValue, pointer: &str) -> bool {
-    root.pointer(pointer).and_then(JsonValue::as_bool)
-        .unwrap_or_else(|| panic!("missing/invalid copied configuration field: {pointer}"))
-}
-
-fn json_u64(root: &JsonValue, pointer: &str) -> u64 {
-    root.pointer(pointer).and_then(JsonValue::as_u64)
-        .unwrap_or_else(|| panic!("missing/invalid copied configuration field: {pointer}"))
-}
-
-fn create_unique_client_id() -> String {
-    let mut bytes = [0u8; 8];
-    rand::rng().fill_bytes(&mut bytes);
-    let mut result = String::from("scada-");
-    for byte in bytes { result.push_str(&format!("{byte:02x}")); }
-    result
-}
-
-fn resolve_client_topic(template: &str, client_id: &str) -> String {
-    if template.matches("{clientId}").count() != 1 {
-        panic!("authentication topic template must contain exactly one {{clientId}}");
-    }
-    template.replace("{clientId}", client_id)
-}
-
-fn require_boolean_tag(root: &JsonValue, address: &str, direction: &str) {
-    let tags = root.get("tags").and_then(JsonValue::as_array).expect("copied configuration has no tags array");
-    let matches: Vec<_> = tags.iter().filter(|tag| tag.get("address").and_then(JsonValue::as_str) == Some(address)).collect();
-    if matches.len() != 1 || matches[0].get("dataType").and_then(JsonValue::as_str) != Some("Boolean") || matches[0].get("direction").and_then(JsonValue::as_str) != Some(direction) {
-        panic!("tag {address} must exist exactly once as Boolean/{direction}");
-    }
-}
-
-static CONFIGURATION: LazyLock<Configuration> = LazyLock::new(|| {
-    let path = env::var("SCADALGERIA_CONFIG_FILE").unwrap_or_else(|_| "scadalgeria-connection.json".to_string());
-    let text = fs::read_to_string(path).expect("unable to read copied SCADALGERIA connection configuration");
-    let root: JsonValue = serde_json::from_str(&text).expect("copied SCADALGERIA connection configuration is not valid JSON");
-
-    if json_string(&root, "/schema") != "scadalgeria.direct-firmware.connection" || json_u64(&root, "/schemaVersion") != 1 { panic!("unsupported connection configuration schema"); }
-    if !json_bool(&root, "/connection/enabled") { panic!("the copied Connection is disabled"); }
-    if json_string(&root, "/mqtt/protocol") != "3.1.1" || !json_bool(&root, "/mqtt/cleanSession") { panic!("MQTT 3.1.1 with cleanSession=true is required"); }
-    if json_string(&root, "/mqtt/broker/transport") != "tcp" { panic!("unsupported copied MQTT transport"); }
-    if json_string(&root, "/mqtt/clientIdRequirement") != "unique-per-active-session" { panic!("unsupported clientIdRequirement"); }
-    if json_u64(&root, "/mqtt/qos/telemetry") != 1 || json_u64(&root, "/mqtt/qos/commands") != 1 || json_u64(&root, "/mqtt/qos/commandResults") != 1 { panic!("copied telemetry/command/result QoS must be 1"); }
-    if json_string(&root, "/authentication/scheme") != "HMAC-SHA256" || json_string(&root, "/encryption/scheme") != "AES-256-GCM" { panic!("unsupported authentication/encryption contract"); }
-    if json_string(&root, "/encryption/sessionKeyDerivation/algorithm") != "HKDF-SHA256" || json_string(&root, "/encryption/sessionKeyDerivation/info") != "SCADA-ENC-v1" { panic!("unsupported session-key derivation contract"); }
-    if json_bool(&root, "/secrets/apiKeySecretIncluded") { panic!("Connection Copy JSON must never contain the API-key secret"); }
-
-    require_boolean_tag(&root, "di.input1", "Input");
-    require_boolean_tag(&root, "do.output1", "Output");
-
-    let client_id = create_unique_client_id();
-    Configuration {
-        host: leak(json_string(&root, "/mqtt/broker/host").to_string()),
-        port: json_u64(&root, "/mqtt/broker/port") as u16,
-        client_id: leak(client_id.clone()),
-        mqtt_username: leak(json_string(&root, "/mqtt/username").to_string()),
-        api_key_id: leak(json_string(&root, "/identity/keyId").to_string()),
-        api_key_token: leak(required_secret("SCADALGERIA_API_KEY")),
-        auth_challenge_topic: leak(resolve_client_topic(json_string(&root, "/mqtt/topics/authenticationChallenge"), &client_id)),
-        auth_response_topic: leak(resolve_client_topic(json_string(&root, "/mqtt/topics/authenticationResponse"), &client_id)),
-        telemetry_topic: leak(json_string(&root, "/mqtt/topics/telemetry").to_string()),
-        commands_topic: leak(json_string(&root, "/mqtt/topics/commands").to_string()),
-        command_result_topic: leak(json_string(&root, "/mqtt/topics/commandResults").to_string()),
-    }
-});
+const CONFIG_SCHEMA: &str = "scadalgeria.direct-firmware.provisioning";
+const CONFIG_SCHEMA_VERSION: u64 = 3;
 
 const INPUT_TAG_ADDRESS: &str = "di.input1";
 const OUTPUT_TAG_ADDRESS: &str = "do.output1";
 
+/// Everything the device needs, resolved and validated once at startup.
+struct Configuration {
+    host: String,
+    port: u16,
+    ca_pem: String,
+    username: String,
+    telemetry_topic: String,
+    commands_topic: String,
+    results_topic: String,
+    batches_per_second: u64,
+    burst_capacity: u64,
+    heartbeat_seconds: u64,
+}
+
+fn require_text(mapping: &JsonValue, key: &str) -> Result<String, AnyError> {
+    match mapping.get(key).and_then(JsonValue::as_str) {
+        Some(value) if !value.is_empty() => Ok(value.to_string()),
+        _ => Err(format!("Copied configuration field '{key}' is missing or empty").into()),
+    }
+}
+
+fn require_positive_int(mapping: &JsonValue, key: &str) -> Result<u64, AnyError> {
+    match mapping.get(key).and_then(JsonValue::as_u64) {
+        Some(value) if value > 0 => Ok(value),
+        _ => Err(format!("Copied configuration field '{key}' must be a positive integer").into()),
+    }
+}
+
+fn require_tag(tags: &[JsonValue], address: &str, direction: &str) -> Result<(), AnyError> {
+    let mut matches = tags
+        .iter()
+        .filter(|tag| tag.get("address").and_then(JsonValue::as_str) == Some(address));
+    let first = matches.next();
+    let exactly_one = first.is_some() && matches.next().is_none();
+    let shape_ok = first.is_some_and(|tag| {
+        tag.get("dataType").and_then(JsonValue::as_str) == Some("Boolean")
+            && tag.get("direction").and_then(JsonValue::as_str) == Some(direction)
+    });
+    if !exactly_one || !shape_ok {
+        return Err(format!("Configuration must contain exactly one Boolean/{direction} tag '{address}'").into());
+    }
+    Ok(())
+}
+
+fn load_configuration() -> Result<Configuration, AnyError> {
+    let path = env::var("SCADALGERIA_CONFIG_FILE")
+        .unwrap_or_else(|_| "scadalgeria-firmware.json".to_string());
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("Cannot read copied configuration '{path}': {error}"))?;
+    let document: JsonValue = serde_json::from_str(&text)?;
+
+    if document.get("schema").and_then(JsonValue::as_str) != Some(CONFIG_SCHEMA)
+        || document.get("schemaVersion").and_then(JsonValue::as_u64) != Some(CONFIG_SCHEMA_VERSION)
+    {
+        return Err("Unsupported configuration; copy it again from SCADALGERIA (schema v3)".into());
+    }
+
+    let empty = JsonValue::Null;
+    let broker = document.get("mqtt").unwrap_or(&empty);
+    let topics = broker.get("topics").unwrap_or(&empty);
+    let policy = document.get("telemetryPolicy").unwrap_or(&empty);
+    let tags = document
+        .get("tags")
+        .and_then(JsonValue::as_array)
+        .ok_or("Copied configuration field 'tags' must be an array")?;
+
+    let port = require_positive_int(broker, "port")?;
+    if port > 65535 || port == 1883 {
+        return Err("The copied port is not an MQTTS port".into());
+    }
+    let ca_pem = require_text(broker, "caCertificatePem")?;
+    if !ca_pem.contains("-----BEGIN CERTIFICATE-----") {
+        return Err("The copied CA certificate is missing".into());
+    }
+
+    require_tag(tags, INPUT_TAG_ADDRESS, "Input")?;
+    require_tag(tags, OUTPUT_TAG_ADDRESS, "Output")?;
+    // maxOrdinaryFramesPerBatch is validated even though this example sends one frame.
+    require_positive_int(policy, "maxOrdinaryFramesPerBatch")?;
+
+    Ok(Configuration {
+        host: require_text(broker, "host")?,
+        port: port as u16,
+        ca_pem,
+        username: require_text(broker, "username")?,
+        telemetry_topic: require_text(topics, "telemetry")?,
+        commands_topic: require_text(topics, "commands")?,
+        results_topic: require_text(topics, "commandResults")?,
+        batches_per_second: require_positive_int(policy, "sustainedBatchesPerSecond")?,
+        burst_capacity: require_positive_int(policy, "burstCapacity")?,
+        heartbeat_seconds: require_positive_int(policy, "heartbeatTimeoutSeconds")?,
+    })
+}
+
+fn required_secret(name: &str) -> Result<String, AnyError> {
+    match env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(format!("Missing required secret: {name}").into()),
+    }
+}
+
+/// One cryptographically random ClientId per running process; reused on reconnect.
+fn create_client_id() -> String {
+    let bytes: [u8; 8] = rand::random();
+    let mut client_id = String::with_capacity(22);
+    client_id.push_str("scada-");
+    for byte in bytes {
+        client_id.push_str(&format!("{byte:02x}"));
+    }
+    client_id
+}
+
 
 // ============================================================================
-//
 // STEP 3 OF 9 — LOCAL DIGITAL I/O
 //
-// BCM17 is an active-low switch input with pull-up.
-// BCM27 is the set-state output controlled by "do.output1".
+//   BCM17 -> input with internal pull-up, switch to GND (active low)
+//   BCM27 -> output, drive only a logic input or a current-limited LED
 //
 // Never connect an industrial load directly to Raspberry Pi GPIO.
 // ============================================================================
 
+const INPUT_GPIO: u8 = 17;
+const OUTPUT_GPIO: u8 = 27;
+
 fn initialize_digital_io() -> Result<(InputPin, OutputPin), AnyError> {
     let gpio = Gpio::new()?;
-
-    let input = gpio
-        .get(17)?
-        .into_input_pullup();
-
-    let output = gpio
-        .get(27)?
-        .into_output_low();
-
+    let input = gpio.get(INPUT_GPIO)?.into_input_pullup();
+    let output = gpio.get(OUTPUT_GPIO)?.into_output_low();
     Ok((input, output))
 }
 
-fn read_digital_input(input: &InputPin) -> i64 {
-    if input.is_low() {
-        1
-    } else {
-        0
-    }
+/// Return 1 when the active-low switch is asserted, otherwise 0.
+fn read_digital_input(input: &InputPin) -> u8 {
+    if input.is_low() { 1 } else { 0 }
 }
 
-fn write_digital_output(
-    output: &mut OutputPin,
-    value: i64,
-) {
+fn write_digital_output(output: &mut OutputPin, value: u8) {
     if value == 1 {
         output.set_high();
     } else {
@@ -210,966 +241,575 @@ fn write_digital_output(
 
 
 // ============================================================================
-// STEP 4 OF 9 — DURABLE DEVICE STATE
+// STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded)
 //
-// Seq survives MQTT reconnects and device/process restarts. The example writes
-// the incremented value before using it. Skipping a value is safe; reusing an
-// old value can be rejected as replay.
+// Sequence must keep increasing for the life of the device: the platform
+// discards a Sequence it has already seen. With a
+// UTC-synchronized clock this needs no disk writes:
 //
-// CommandResultDto bytes are stored by a SHA-256 hash of CommandDto.Id so a
-// normal redelivery can return the same result without reapplying the output.
+//     seq = max(lastSeq + 1, currentUnixMs)
+//
+// The command-result cache answers QoS-1 redelivery without actuating twice.
+// HashMap lookup + VecDeque insertion order give O(1) lookup, insert and
+// oldest-first eviction; both are preallocated for 64 entries and never grow.
+// It lives in RAM: fine for this idempotent set-state output. A non-idempotent
+// actuator needs a durable command journal.
 // ============================================================================
 
-const SEQUENCE_FILE: &str = ".scadalgeria-seq";
-const RESULTS_DIRECTORY: &str = ".scadalgeria-results";
 const MAX_CACHED_RESULTS: usize = 64;
+const MAX_COMMAND_ID_BYTES: usize = 128;
+const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
-fn reserve_next_sequence() -> Result<u64, AnyError> {
-    let path = Path::new(SEQUENCE_FILE);
-
-    let current = fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let next = current
-        .checked_add(1)
-        .ok_or("sequence exhausted")?;
-
-    let temporary_path = Path::new(".scadalgeria-seq.tmp");
-
-    fs::write(
-        temporary_path,
-        next.to_string(),
-    )?;
-
-    fs::rename(
-        temporary_path,
-        path,
-    )?;
-
-    Ok(next)
+fn current_unix_milliseconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
-fn command_result_path(command_id: &str) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(command_id.as_bytes());
-
-    let digest = hasher.finalize();
-
-    let file_name: String = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-
-    PathBuf::from(RESULTS_DIRECTORY)
-        .join(file_name)
+fn current_unix_seconds() -> i64 {
+    (current_unix_milliseconds() / 1000) as i64
 }
 
-fn get_cached_command_result(command_id: &str) -> Option<Vec<u8>> {
-    fs::read(
-        command_result_path(command_id),
-    )
-    .ok()
+struct SequenceCounter {
+    last: u64,
 }
 
-fn remember_command_result(
-    command_id: &str,
-    result: &[u8],
-) -> Result<(), AnyError> {
-    fs::create_dir_all(
-        RESULTS_DIRECTORY,
-    )?;
-
-    let result_path = command_result_path(
-        command_id,
-    );
-
-    let temporary_path = result_path.with_extension("tmp");
-
-    fs::write(
-        &temporary_path,
-        result,
-    )?;
-
-    fs::rename(
-        temporary_path,
-        result_path,
-    )?;
-
-    prune_command_result_cache()?;
-
-    Ok(())
-}
-
-fn prune_command_result_cache() -> Result<(), AnyError> {
-    let mut files: Vec<_> = fs::read_dir(RESULTS_DIRECTORY)?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_file())
-        .collect();
-
-    if files.len() <= MAX_CACHED_RESULTS {
-        return Ok(());
-    }
-
-    files.sort_by_key(|entry| {
-        entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(UNIX_EPOCH)
-    });
-
-    while files.len() > MAX_CACHED_RESULTS {
-        let oldest = files.remove(0);
-        let _ = fs::remove_file(oldest.path());
-    }
-
-    Ok(())
-}
-
-
-// ============================================================================
-// STEP 5 OF 9 — AUTHENTICATION CRYPTOGRAPHY AND SESSION STATE
-// ============================================================================
-
-fn current_unix_milliseconds() -> Result<u64, AnyError> {
-    Ok(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_millis()
-            .try_into()?,
-    )
-}
-
-fn current_unix_seconds() -> Result<u64, AnyError> {
-    Ok(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs(),
-    )
-}
-
-fn pack_messagepack(value: &Value) -> Result<Vec<u8>, AnyError> {
-    let mut buffer = Vec::new();
-
-    write_value(
-        &mut buffer,
-        value,
-    )?;
-
-    Ok(buffer)
-}
-
-fn unpack_messagepack(bytes: &[u8]) -> Result<Value, AnyError> {
-    Ok(
-        read_value(
-            &mut Cursor::new(bytes),
-        )?,
-    )
-}
-
-fn require_array<'a>(
-    value: &'a Value,
-    field_name: &str,
-) -> Result<&'a Vec<Value>, AnyError> {
-    value
-        .as_array()
-        .ok_or_else(|| format!("{field_name} must be a MessagePack array").into())
-}
-
-fn require_binary(
-    value: &Value,
-    field_name: &str,
-) -> Result<Vec<u8>, AnyError> {
-    match value {
-        Value::Binary(bytes) => Ok(bytes.clone()),
-        _ => Err(format!("{field_name} must be MessagePack binary").into()),
+impl SequenceCounter {
+    fn next(&mut self) -> u64 {
+        self.last = (self.last + 1).max(current_unix_milliseconds());
+        self.last
     }
 }
 
-fn require_string(
-    value: &Value,
-    field_name: &str,
-) -> Result<String, AnyError> {
-    value
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("{field_name} must be a string").into())
-}
-
-fn require_unsigned_integer(
-    value: &Value,
-    field_name: &str,
-) -> Result<u64, AnyError> {
-    if let Some(number) = value.as_u64() {
-        return Ok(number);
-    }
-
-    if let Some(number) = value.as_i64() {
-        if number >= 0 {
-            return Ok(number as u64);
-        }
-    }
-
-    Err(
-        format!("{field_name} must be a non-negative integer").into(),
-    )
-}
-
-fn require_boolean(
-    value: &Value,
-    field_name: &str,
-) -> Result<bool, AnyError> {
-    value
-        .as_bool()
-        .ok_or_else(|| format!("{field_name} must be a boolean").into())
-}
-
-fn derive_session_key(
-    server_nonce: &[u8],
-    client_nonce: &[u8],
-) -> Result<[u8; 32], AnyError> {
-    let mut salt = Vec::with_capacity(32);
-    salt.extend_from_slice(server_nonce);
-    salt.extend_from_slice(client_nonce);
-
-    let hkdf = Hkdf::<Sha256>::new(
-        Some(&salt),
-        CONFIGURATION.api_key_token.as_bytes(),
-    );
-
-    let mut session_key = [0u8; 32];
-
-    hkdf.expand(
-        b"SCADA-ENC-v1",
-        &mut session_key,
-    )?;
-
-    Ok(session_key)
-}
-
-fn build_authentication_proof(
-    server_nonce: &[u8],
-    client_nonce: &[u8],
-) -> Result<Vec<u8>, AnyError> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(
-        CONFIGURATION.api_key_token.as_bytes(),
-    )?;
-
-    mac.update(server_nonce);
-    mac.update(client_nonce);
-    mac.update(CONFIGURATION.client_id.as_bytes());
-
-    Ok(
-        mac.finalize()
-            .into_bytes()
-            .to_vec(),
-    )
-}
-
-
-// ============================================================================
-// STEP 6 OF 9 — MESSAGEPACK DTOs AND AES-256-GCM ENVELOPE
-//
-// Envelope:
-//
-//   [ KeyId, Nonce:bin12, Ciphertext, GcmTag:bin16, Seq, TsUnixMs ]
-//
-// AAD:
-//
-//   UInt64BE(Seq) || UInt64BE(TsUnixMs)
-// ============================================================================
-
-fn build_envelope_aad(
-    sequence: u64,
-    timestamp_ms: u64,
-) -> [u8; 16] {
-    let mut aad = [0u8; 16];
-
-    aad[0..8].copy_from_slice(
-        &sequence.to_be_bytes(),
-    );
-
-    aad[8..16].copy_from_slice(
-        &timestamp_ms.to_be_bytes(),
-    );
-
-    aad
-}
-
-fn encrypt_scadalgeria_payload(
-    session_key: &[u8; 32],
-    inner_message: &Value,
-) -> Result<Vec<u8>, AnyError> {
-    let sequence = reserve_next_sequence()?;
-    let timestamp_ms = current_unix_milliseconds()?;
-
-    let mut nonce = [0u8; 12];
-    rand::rng().fill_bytes(&mut nonce);
-
-    let plaintext = pack_messagepack(
-        inner_message,
-    )?;
-
-    let cipher = Aes256Gcm::new_from_slice(
-        session_key,
-    )?;
-
-    let aad = build_envelope_aad(
-        sequence,
-        timestamp_ms,
-    );
-
-    let ciphertext_and_tag = cipher.encrypt(
-        Nonce::from_slice(&nonce),
-        Payload {
-            msg: &plaintext,
-            aad: &aad,
-        },
-    )?;
-
-    let ciphertext_length = ciphertext_and_tag.len() - 16;
-
-    let ciphertext = ciphertext_and_tag[..ciphertext_length]
-        .to_vec();
-
-    let gcm_tag = ciphertext_and_tag[ciphertext_length..]
-        .to_vec();
-
-    let envelope = Value::Array(vec![
-        CONFIGURATION.api_key_id.into(),
-        Value::Binary(nonce.to_vec()),
-        Value::Binary(ciphertext),
-        Value::Binary(gcm_tag),
-        sequence.into(),
-        timestamp_ms.into(),
-    ]);
-
-    pack_messagepack(
-        &envelope,
-    )
-}
-
-fn decrypt_scadalgeria_payload(
-    session_key: &[u8; 32],
-    envelope_payload: &[u8],
-) -> Result<Value, AnyError> {
-    let envelope = unpack_messagepack(
-        envelope_payload,
-    )?;
-
-    let fields = require_array(
-        &envelope,
-        "AesGcmEnvelopeDto",
-    )?;
-
-    if fields.len() != 6 {
-        return Err(
-            "AesGcmEnvelopeDto must contain exactly 6 fields".into(),
-        );
-    }
-
-    let key_id = require_string(
-        &fields[0],
-        "KeyId",
-    )?;
-
-    let nonce = require_binary(
-        &fields[1],
-        "Nonce",
-    )?;
-
-    let ciphertext = require_binary(
-        &fields[2],
-        "Ciphertext",
-    )?;
-
-    let gcm_tag = require_binary(
-        &fields[3],
-        "GcmTag",
-    )?;
-
-    let sequence = require_unsigned_integer(
-        &fields[4],
-        "Seq",
-    )?;
-
-    let timestamp_ms = require_unsigned_integer(
-        &fields[5],
-        "TsUnixMs",
-    )?;
-
-    if key_id != CONFIGURATION.api_key_id {
-        return Err(
-            "Encrypted envelope KeyId does not match this credential".into(),
-        );
-    }
-
-    if nonce.len() != 12 {
-        return Err(
-            "Encrypted envelope nonce must be 12 bytes".into(),
-        );
-    }
-
-    if gcm_tag.len() != 16 {
-        return Err(
-            "Encrypted envelope GCM tag must be 16 bytes".into(),
-        );
-    }
-
-    let mut ciphertext_and_tag = ciphertext;
-    ciphertext_and_tag.extend_from_slice(&gcm_tag);
-
-    let cipher = Aes256Gcm::new_from_slice(
-        session_key,
-    )?;
-
-    let aad = build_envelope_aad(
-        sequence,
-        timestamp_ms,
-    );
-
-    let plaintext = cipher.decrypt(
-        Nonce::from_slice(&nonce),
-        Payload {
-            msg: &ciphertext_and_tag,
-            aad: &aad,
-        },
-    )?;
-
-    unpack_messagepack(
-        &plaintext,
-    )
-}
-
-fn publish_encrypted_message(
-    client: &mut Client,
-    session_key: &[u8; 32],
-    topic: &str,
-    inner_message: &Value,
-) -> Result<(), AnyError> {
-    let encrypted_payload = encrypt_scadalgeria_payload(
-        session_key,
-        inner_message,
-    )?;
-
-    client.publish(
-        topic,
-        QoS::AtLeastOnce,
-        false,
-        encrypted_payload,
-    )?;
-
-    Ok(())
-}
-
-
-// ============================================================================
-// STEP 7 OF 9 — MQTT HELPERS, AUTHENTICATION, AND TELEMETRY
-// ============================================================================
-
-fn authenticate_with_scadalgeria(
-    client: &mut Client,
-    challenge_payload: &[u8],
-) -> Result<[u8; 32], AnyError> {
-    let challenge = unpack_messagepack(
-        challenge_payload,
-    )?;
-
-    let fields = require_array(
-        &challenge,
-        "MqttAuthChallengeDto",
-    )?;
-
-    if fields.len() != 2 {
-        return Err(
-            "MqttAuthChallengeDto must contain exactly 2 fields".into(),
-        );
-    }
-
-    let server_nonce = require_binary(
-        &fields[0],
-        "ServerNonce",
-    )?;
-
-    let expires_at_ms = require_unsigned_integer(
-        &fields[1],
-        "ExpiresAtUnixMs",
-    )?;
-
-    if server_nonce.len() != 16 {
-        return Err(
-            "Authentication ServerNonce must be 16 bytes".into(),
-        );
-    }
-
-    if current_unix_milliseconds()? >= expires_at_ms {
-        return Err(
-            "SCADALGERIA authentication challenge expired".into(),
-        );
-    }
-
-    let mut client_nonce = [0u8; 16];
-    rand::rng().fill_bytes(&mut client_nonce);
-
-    let authentication_proof = build_authentication_proof(
-        &server_nonce,
-        &client_nonce,
-    )?;
-
-    let session_key = derive_session_key(
-        &server_nonce,
-        &client_nonce,
-    )?;
-
-    let auth_response = Value::Array(vec![
-        Value::Binary(client_nonce.to_vec()),
-        Value::Binary(authentication_proof),
-    ]);
-
-    client.publish(
-        CONFIGURATION.auth_response_topic,
-        QoS::AtLeastOnce,
-        false,
-        pack_messagepack(&auth_response)?,
-    )?;
-
-    client.subscribe(
-        CONFIGURATION.commands_topic,
-        QoS::AtLeastOnce,
-    )?;
-
-    Ok(session_key)
-}
-
-fn publish_digital_input_telemetry(
-    client: &mut Client,
-    session_key: &[u8; 32],
-    input: &InputPin,
-) -> Result<(), AnyError> {
-    let input_value = read_digital_input(input);
-
-    let tag_frame = Value::Array(vec![
-        INPUT_TAG_ADDRESS.into(),
-        (input_value as f64).into(),
-        Value::Nil,
-        0.into(),
-        192.into(),
-    ]);
-
-    let tag_frame_batch = Value::Array(vec![
-        Value::Array(vec![tag_frame]),
-        Value::Nil,
-        1.into(),
-    ]);
-
-    publish_encrypted_message(
-        client,
-        session_key,
-        CONFIGURATION.telemetry_topic,
-        &tag_frame_batch,
-    )?;
-
-    println!(
-        "Telemetry sent: {INPUT_TAG_ADDRESS}={input_value}",
-    );
-
-    Ok(())
-}
-
-
-// ============================================================================
-// STEP 8 OF 9 — COMMAND VALIDATION, LOCAL ACTUATION, AND COMMAND RESULT
-// ============================================================================
-
-fn parse_output_bit(value: &Value) -> Result<i64, AnyError> {
-    if let Some(boolean) = value.as_bool() {
-        return Ok(if boolean { 1 } else { 0 });
-    }
-
-    if let Some(number) = value.as_i64() {
-        if number == 0 || number == 1 {
-            return Ok(number);
-        }
-    }
-
-    if let Some(number) = value.as_u64() {
-        if number <= 1 {
-            return Ok(number as i64);
-        }
-    }
-
-    Err(
-        "do.output1 accepts only 0 or 1".into(),
-    )
-}
-
-fn build_command_result(
-    command_id: &str,
+/// The semantic result of a command. It is re-encoded with a NEW sequence
+/// every time it is published; old packet bytes are never reused.
+struct CommandOutcome {
     success: bool,
-    error_message: Option<String>,
-    data: Option<String>,
-) -> Value {
-    Value::Array(vec![
-        command_id.into(),
-        success.into(),
-        error_message
-            .map(Value::from)
-            .unwrap_or(Value::Nil),
-        data
-            .map(Value::from)
-            .unwrap_or(Value::Nil),
-        1.into(),
-    ])
+    applied_value: u8,     // meaningful when success = true
+    error_message: String, // meaningful when success = false
 }
 
-fn handle_scadalgeria_command(
-    client: &mut Client,
-    session_key: &[u8; 32],
-    output: &mut OutputPin,
-    encrypted_payload: &[u8],
-) -> Result<(), AnyError> {
-    let command = decrypt_scadalgeria_payload(
-        session_key,
-        encrypted_payload,
-    )?;
+struct ResultCache {
+    results: HashMap<String, CommandOutcome>,
+    insertion_order: VecDeque<String>,
+}
 
-    let fields = require_array(
-        &command,
-        "CommandDto",
-    )?;
-
-    if fields.len() != 10 {
-        return Err(
-            "CommandDto must contain exactly 10 fields".into(),
-        );
+impl ResultCache {
+    fn new() -> Self {
+        Self {
+            results: HashMap::with_capacity(MAX_CACHED_RESULTS + 1),
+            insertion_order: VecDeque::with_capacity(MAX_CACHED_RESULTS + 1),
+        }
     }
 
-    let command_id = require_string(
-        &fields[0],
-        "Command Id",
-    )?;
-
-    if command_id.is_empty() {
-        return Err(
-            "Command Id must not be empty".into(),
-        );
+    fn get(&self, command_id: &str) -> Option<&CommandOutcome> {
+        self.results.get(command_id)
     }
 
-    if let Some(cached_bytes) = get_cached_command_result(&command_id) {
-        let cached_result = unpack_messagepack(
-            &cached_bytes,
-        )?;
-
-        println!(
-            "Command redelivery detected: {command_id}; returning cached result",
-        );
-
-        publish_encrypted_message(
-            client,
-            session_key,
-            CONFIGURATION.command_result_topic,
-            &cached_result,
-        )?;
-
-        return Ok(());
+    fn remember(&mut self, command_id: &str, outcome: CommandOutcome) {
+        if self.results.insert(command_id.to_string(), outcome).is_none() {
+            self.insertion_order.push_back(command_id.to_string());
+        }
+        if self.insertion_order.len() > MAX_CACHED_RESULTS {
+            if let Some(oldest) = self.insertion_order.pop_front() {
+                self.results.remove(&oldest);
+            }
+        }
     }
+}
 
-    let operation_result = (|| -> Result<Value, AnyError> {
-        let tag_address = require_string(
-            &fields[1],
-            "TagAddress",
-        )?;
 
-        let expiry_epoch_seconds = require_unsigned_integer(
-            &fields[4],
-            "Expiry",
-        )?;
+// ============================================================================
+// STEP 5 OF 9 — TLS + MQTT 3.1.1 SESSION SETTINGS
+//
+//   MQTT 3.1.1 (rumqttc v4 client), CleanSession=true, keep-alive 60 s
+//   TLS 1.2+ (rustls) trusting only the copied CA, loaded from memory;
+//   rustls verifies the certificate against mqtt.host
+//   username = copied mqtt.username, password = API-key secret
+//
+// There is no plaintext fallback and no "insecure" switch.
+// ============================================================================
 
-        let requires_confirmation = require_boolean(
-            &fields[7],
-            "RequiresConfirmation",
-        )?;
+const MAX_PACKET_BYTES: usize = 1_048_576;
 
-        let confirmed = require_boolean(
-            &fields[8],
-            "Confirmed",
-        )?;
+fn build_mqtt_options(config: &Configuration, client_id: &str, api_key_secret: &str) -> MqttOptions {
+    let mut options = MqttOptions::new(client_id, config.host.as_str(), config.port);
+    options.set_clean_session(true);
+    options.set_keep_alive(Duration::from_secs(60));
+    options.set_credentials(config.username.as_str(), api_key_secret);
+    options.set_max_packet_size(MAX_PACKET_BYTES, MAX_PACKET_BYTES);
+    options.set_transport(Transport::tls_with_config(TlsConfiguration::Simple {
+        ca: config.ca_pem.as_bytes().to_vec(),
+        alpn: None,
+        client_auth: None,
+    }));
+    options
+}
 
-        let schema_version = require_unsigned_integer(
-            &fields[9],
-            "SchemaVersion",
-        )?;
 
-        if schema_version != 2 {
-            return Err(
-                "unsupported CommandDto schema version".into(),
-            );
-        }
+// ============================================================================
+// STEP 6 OF 9 — MESSAGEPACK PACKET v2 CODEC
+//
+//   Packet        = [ 2, Sequence:uint64, TransmitTimestampUnixMs:uint64, Body ]
+//   TagFrameBatch = [ Frames, TraceId|nil, 1 ]
+//   TagFrame      = [ Address, ValNum|nil, ValStr|nil, TsUnixMs, Quality ]
+//   Command       = [ Id, TagAddress, Value, Timestamp(ext -1), Expiry,
+//                     LeasedUntil|nil, TraceId|nil, RequiresConfirmation,
+//                     Confirmed, 2 ]
+//   CommandResult = [ CommandId, Success, ErrorMessage|nil, Data|nil, 1 ]
+//
+// Body is a nested native MessagePack value, never a byte string.
+// Encoding writes the fixed shapes straight into one reused Vec<u8> (no value
+// tree, no growth after the first packets). Decoding reads the command in
+// place: strings borrow from the received payload and the ten fields land in
+// a fixed array, so a command costs no heap allocation to parse.
+// ============================================================================
 
-        if tag_address != OUTPUT_TAG_ADDRESS {
-            return Err(
-                format!("unsupported command address: {tag_address}").into(),
-            );
-        }
+const PACKET_VERSION: u8 = 2;
+const QUALITY_GOOD: u64 = 192;
 
-        if expiry_epoch_seconds <= current_unix_seconds()? {
-            return Err(
-                "command expired".into(),
-            );
-        }
+type EncodeResult = Result<(), AnyError>;
 
-        if requires_confirmation && !confirmed {
-            return Err(
-                "command requires operator confirmation".into(),
-            );
-        }
-
-        let output_value = parse_output_bit(
-            &fields[2],
-        )?;
-
-        write_digital_output(
-            output,
-            output_value,
-        );
-
-        println!(
-            "Command applied: {OUTPUT_TAG_ADDRESS}={output_value}",
-        );
-
-        Ok(
-            build_command_result(
-                &command_id,
-                true,
-                None,
-                Some(format!(
-                    "{{\"appliedValue\":{output_value}}}"
-                )),
-            ),
-        )
-    })();
-
-    let final_result = match operation_result {
-        Ok(result) => result,
-        Err(error) => {
-            let bounded_error: String = error
-                .to_string()
-                .chars()
-                .take(256)
-                .collect();
-
-            eprintln!(
-                "Command rejected: {bounded_error}",
-            );
-
-            build_command_result(
-                &command_id,
-                false,
-                Some(bounded_error),
-                None,
-            )
-        }
-    };
-
-    let final_result_bytes = pack_messagepack(
-        &final_result,
-    )?;
-
-    remember_command_result(
-        &command_id,
-        &final_result_bytes,
-    )?;
-
-    publish_encrypted_message(
-        client,
-        session_key,
-        CONFIGURATION.command_result_topic,
-        &final_result,
-    )?;
-
+fn write_packet_header(buffer: &mut Vec<u8>, sequence: u64, timestamp_ms: u64) -> EncodeResult {
+    buffer.clear();
+    mp_encode::write_array_len(buffer, 4)?;
+    mp_encode::write_pfix(buffer, PACKET_VERSION)?;
+    mp_encode::write_uint(buffer, sequence)?;
+    mp_encode::write_uint(buffer, timestamp_ms)?;
     Ok(())
 }
 
+fn encode_telemetry(buffer: &mut Vec<u8>, sequence: u64, input_value: u8) -> EncodeResult {
+    write_packet_header(buffer, sequence, current_unix_milliseconds())?;
+    mp_encode::write_array_len(buffer, 3)?;           // TagFrameBatch
+    mp_encode::write_array_len(buffer, 1)?;           //   Frames (one frame)
+    mp_encode::write_array_len(buffer, 5)?;           //     TagFrame
+    mp_encode::write_str(buffer, INPUT_TAG_ADDRESS)?; //       Address
+    mp_encode::write_f64(buffer, input_value as f64)?; //      ValNum (always float64)
+    mp_encode::write_nil(buffer)?;                    //       ValStr
+    mp_encode::write_pfix(buffer, 0)?;                //       TsUnixMs = 0 (platform stamps)
+    mp_encode::write_uint(buffer, QUALITY_GOOD)?;     //       Quality
+    mp_encode::write_nil(buffer)?;                    //   TraceId
+    mp_encode::write_pfix(buffer, 1)?;                //   SchemaVersion
+    Ok(())
+}
+
+fn encode_command_result(buffer: &mut Vec<u8>, sequence: u64, command_id: &str, outcome: &CommandOutcome) -> EncodeResult {
+    write_packet_header(buffer, sequence, current_unix_milliseconds())?;
+    mp_encode::write_array_len(buffer, 5)?;
+    mp_encode::write_str(buffer, command_id)?;
+    mp_encode::write_bool(buffer, outcome.success)?;
+    if outcome.success {
+        mp_encode::write_nil(buffer)?;
+        mp_encode::write_str(buffer, if outcome.applied_value == 1 { "{\"appliedValue\":1}" } else { "{\"appliedValue\":0}" })?;
+    } else {
+        mp_encode::write_str(buffer, &outcome.error_message)?;
+        mp_encode::write_nil(buffer)?;
+    }
+    mp_encode::write_pfix(buffer, 1)?;
+    Ok(())
+}
+
+/// One decoded MessagePack scalar. Strings borrow from the payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scalar<'a> {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(&'a str),
+    Timestamp, // MessagePack timestamp extension (type -1): accepted and skipped
+}
+
+impl fmt::Display for Scalar<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scalar::Nil => write!(f, "None"),
+            Scalar::Bool(value) => write!(f, "{value}"),
+            Scalar::Int(value) => write!(f, "{value}"),
+            Scalar::Float(value) => write!(f, "{value}"),
+            Scalar::Str(value) => write!(f, "{value}"),
+            Scalar::Timestamp => write!(f, "timestamp"),
+        }
+    }
+}
+
+const MALFORMED: &str = "malformed MessagePack";
+
+/// A cursor over the received payload. Every read advances "rest".
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn array_len(&mut self) -> Result<u32, &'static str> {
+        mp_decode::read_array_len(&mut self.rest).map_err(|_| "expected a MessagePack array")
+    }
+
+    fn scalar(&mut self) -> Result<Scalar<'a>, &'static str> {
+        let first = *self.rest.first().ok_or(MALFORMED)?;
+        match Marker::from_u8(first) {
+            Marker::Null => {
+                mp_decode::read_nil(&mut self.rest).map_err(|_| MALFORMED)?;
+                Ok(Scalar::Nil)
+            }
+            Marker::True | Marker::False => {
+                Ok(Scalar::Bool(mp_decode::read_bool(&mut self.rest).map_err(|_| MALFORMED)?))
+            }
+            Marker::FixPos(_) | Marker::FixNeg(_)
+            | Marker::U8 | Marker::U16 | Marker::U32 | Marker::U64
+            | Marker::I8 | Marker::I16 | Marker::I32 | Marker::I64 => {
+                Ok(Scalar::Int(mp_decode::read_int(&mut self.rest).map_err(|_| "integer out of range")?))
+            }
+            Marker::F32 => Ok(Scalar::Float(mp_decode::read_f32(&mut self.rest).map_err(|_| MALFORMED)? as f64)),
+            Marker::F64 => Ok(Scalar::Float(mp_decode::read_f64(&mut self.rest).map_err(|_| MALFORMED)?)),
+            Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32 => {
+                let (text, rest) = mp_decode::read_str_from_slice(self.rest).map_err(|_| "invalid UTF-8 string")?;
+                self.rest = rest;
+                Ok(Scalar::Str(text))
+            }
+            Marker::FixExt4 | Marker::FixExt8 | Marker::Ext8 => {
+                let meta = mp_decode::read_ext_meta(&mut self.rest).map_err(|_| MALFORMED)?;
+                let size = meta.size as usize;
+                if meta.typeid != -1 || size > self.rest.len() {
+                    return Err("unsupported MessagePack extension");
+                }
+                self.rest = &self.rest[size..];
+                Ok(Scalar::Timestamp)
+            }
+            _ => Err("unsupported MessagePack value in command"),
+        }
+    }
+}
+
+const COMMAND_FIELDS: usize = 10;
+
+/// The command body, read in place. Fields beyond the tenth are only counted.
+struct CommandFields<'a> {
+    count: u32,
+    fields: [Scalar<'a>; COMMAND_FIELDS],
+}
+
+fn decode_command(payload: &[u8]) -> Result<CommandFields<'_>, &'static str> {
+    if payload.is_empty() || payload.len() > MAX_PACKET_BYTES {
+        return Err("Command packet is empty or too large");
+    }
+    let mut reader = Reader { rest: payload };
+
+    let header_ok = reader.array_len()? == 4
+        && reader.scalar()? == Scalar::Int(PACKET_VERSION as i64)
+        && matches!(reader.scalar()?, Scalar::Int(sequence) if sequence > 0)
+        && matches!(reader.scalar()?, Scalar::Int(timestamp) if timestamp > 0);
+    if !header_ok {
+        return Err("Unsupported command packet");
+    }
+
+    let count = reader.array_len()?;
+    let mut fields = [Scalar::Nil; COMMAND_FIELDS];
+    for index in 0..count as usize {
+        let value = reader.scalar()?;
+        if index < COMMAND_FIELDS {
+            fields[index] = value;
+        }
+    }
+    Ok(CommandFields { count, fields })
+}
+
 
 // ============================================================================
-// STEP 9 OF 9 — MQTT 3.1.1 LIFECYCLE, RECONNECT, AND MAIN LOOP
+// STEP 7 OF 9 — TELEMETRY: ON CHANGE + HEARTBEAT + TOKEN BUCKET
 //
-// recv_timeout() is used instead of a blocking iterator so the process can
-// continue sending periodic telemetry even when no MQTT packet arrives.
+// di.input1 is sent when it changes and re-sent every heartbeatTimeoutSeconds/2
+// so the connection stays online. The token bucket enforces the copied
+// sustainedBatchesPerSecond / burstCapacity. When no token is available only
+// a "pending" flag is kept: the latest value wins, nothing queues.
+// TsUnixMs = 0 asks the platform to stamp the capture time.
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingSubscription {
-    AuthenticationChallenge,
-    Commands,
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_second: f64,
+    updated: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: u64, refill_per_second: u64) -> Self {
+        Self {
+            tokens: capacity as f64,
+            capacity: capacity as f64,
+            refill_per_second: refill_per_second as f64,
+            updated: Instant::now(),
+        }
+    }
+
+    fn try_take(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.updated).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_second).min(self.capacity);
+        self.updated = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct TelemetryState {
+    bucket: TokenBucket,
+    heartbeat_interval: Duration,
+    last_sent_value: Option<u8>,
+    next_heartbeat: Instant,
+    pending: bool,
+}
+
+
+// ============================================================================
+// STEP 8 OF 9 — COMMAND VALIDATION, ACTUATION, AND RESULT
+//
+// Order: decode → dedupe by Id (cached result re-sent, no actuation) →
+// validate (field count, schema, address, expiry, confirmation, value) →
+// actuate → cache → publish result.
+// ============================================================================
+
+fn parse_output_bit(value: Scalar<'_>) -> Result<u8, String> {
+    match value {
+        Scalar::Bool(flag) => Ok(flag as u8),
+        Scalar::Int(number) if number == 0 || number == 1 => Ok(number as u8),
+        Scalar::Float(number) if number == 0.0 || number == 1.0 => Ok(number as u8),
+        _ => Err(format!("{OUTPUT_TAG_ADDRESS} accepts only 0 or 1")),
+    }
+}
+
+/// Validate the command and, only when every check passes, drive the output.
+fn execute_command(command: &CommandFields<'_>, output: &mut OutputPin) -> Result<u8, String> {
+    if command.count as usize != COMMAND_FIELDS {
+        return Err("Command must contain exactly 10 fields".to_string());
+    }
+    let [_id, address, value, _timestamp, expiry, _leased, _trace, requires_confirmation, confirmed, schema] =
+        command.fields;
+
+    if schema != Scalar::Int(2) {
+        return Err(format!("Unsupported command schema version {schema}"));
+    }
+    if address != Scalar::Str(OUTPUT_TAG_ADDRESS) {
+        return Err(format!("Unsupported command address: {address}"));
+    }
+    match expiry {
+        Scalar::Int(expiry_seconds) if expiry_seconds > current_unix_seconds() => {}
+        _ => return Err("Command expired".to_string()),
+    }
+    if requires_confirmation == Scalar::Bool(true) && confirmed != Scalar::Bool(true) {
+        return Err("Command requires operator confirmation".to_string());
+    }
+
+    let output_value = parse_output_bit(value)?;
+    write_digital_output(output, output_value);
+    println!("Command applied: {OUTPUT_TAG_ADDRESS}={output_value}");
+    Ok(output_value)
+}
+
+fn bounded_message(message: &str) -> String {
+    message.chars().take(MAX_ERROR_MESSAGE_CHARS).collect()
+}
+
+
+// ============================================================================
+// STEP 9 OF 9 — MQTT LIFECYCLE, RECONNECT, AND MAIN LOOP
+//
+// CONNACK 4 (bad credentials) and 5 (not authorized) are permanent: stop
+// instead of hammering the broker. Other failures reconnect with exponential
+// backoff (1 s → 60 s) plus jitter. The session is ready after the commands
+// SUBACK grants QoS 1.
+//
+// rumqttc drives the connection from Connection::recv*. While disconnected we
+// block in recv() so a TLS handshake is never cut short; once connected we
+// poll with a 50 ms timeout so the input is sampled at about 20 Hz.
+// ============================================================================
+
+struct Device {
+    client: Client,
+    config: Configuration,
+    output: OutputPin,
+    sequence: SequenceCounter,
+    results: ResultCache,
+    encode_buffer: Vec<u8>,
+}
+
+impl Device {
+    /// Publish the bytes currently in encode_buffer at QoS 1, retain = false.
+    /// rumqttc takes ownership of topic and payload, so it copies them once.
+    /// try_publish never blocks this thread, which also drives the network.
+    fn publish_buffer(&self, topic: &str) -> Result<(), AnyError> {
+        self.client
+            .try_publish(topic, QoS::AtLeastOnce, false, self.encode_buffer.as_slice())
+            .map_err(|error| format!("MQTT publish failed locally: {error}").into())
+    }
+
+    fn publish_digital_input(&mut self, value: u8) -> Result<(), AnyError> {
+        let sequence = self.sequence.next();
+        encode_telemetry(&mut self.encode_buffer, sequence, value)?;
+        self.publish_buffer(&self.config.telemetry_topic)?;
+        println!("Telemetry sent: {INPUT_TAG_ADDRESS}={value}");
+        Ok(())
+    }
+
+    fn publish_result(&mut self, command_id: &str) -> Result<(), AnyError> {
+        let outcome = self.results.get(command_id).ok_or("result missing from cache")?;
+        let sequence = self.sequence.next();
+        encode_command_result(&mut self.encode_buffer, sequence, command_id, outcome)?;
+        self.publish_buffer(&self.config.results_topic)
+    }
+
+    fn handle_command(&mut self, payload: &[u8]) -> Result<(), AnyError> {
+        let command = decode_command(payload)?;
+        let command_id = match command.fields[0] {
+            Scalar::Str(id) if command.count > 0 && !id.is_empty() && id.len() <= MAX_COMMAND_ID_BYTES => id,
+            _ => return Err("Command without a valid Id".into()),
+        };
+
+        if self.results.get(command_id).is_some() {
+            println!("Command redelivery {command_id}: re-sending cached result");
+            return self.publish_result(command_id);
+        }
+
+        let outcome = match execute_command(&command, &mut self.output) {
+            Ok(applied_value) => CommandOutcome { success: true, applied_value, error_message: String::new() },
+            Err(message) => {
+                println!("Command rejected: {message}");
+                CommandOutcome { success: false, applied_value: 0, error_message: bounded_message(&message) }
+            }
+        };
+
+        self.results.remember(command_id, outcome);
+        self.publish_result(command_id)
+    }
+
+    /// One telemetry decision: called about 20 times per second while ready.
+    fn service_telemetry(&mut self, input: &InputPin, telemetry: &mut TelemetryState) -> Result<(), AnyError> {
+        let value = read_digital_input(input);
+        let now = Instant::now();
+        if telemetry.last_sent_value != Some(value) || now >= telemetry.next_heartbeat {
+            telemetry.pending = true;
+        }
+        if telemetry.pending && telemetry.bucket.try_take() {
+            self.publish_digital_input(value)?;
+            telemetry.last_sent_value = Some(value);
+            telemetry.pending = false;
+            telemetry.next_heartbeat = now + telemetry.heartbeat_interval;
+        }
+        Ok(())
+    }
+}
+
+fn backoff_with_jitter(delay: Duration) -> Duration {
+    delay + delay.mul_f64(rand::random::<f64>() / 2.0)
 }
 
 fn main() -> Result<(), AnyError> {
-    let (input, mut output) = initialize_digital_io()?;
+    let config = load_configuration()?;
+    let api_key_secret = required_secret("SCADALGERIA_API_KEY")?;
+    let client_id = create_client_id();
+    let (input, output) = initialize_digital_io()?;
 
-    let mut mqtt_options = MqttOptions::new(
-        CONFIGURATION.client_id,
-        CONFIGURATION.host,
-        CONFIGURATION.port,
-    );
+    let options = build_mqtt_options(&config, &client_id, &api_key_secret);
+    let (client, mut connection) = Client::new(options, 16);
 
-    mqtt_options.set_clean_session(true);
-    mqtt_options.set_credentials(
-        CONFIGURATION.mqtt_username,
-        "",
-    );
-    mqtt_options.set_keep_alive(
-        Duration::from_secs(60),
-    );
+    let mut telemetry = TelemetryState {
+        bucket: TokenBucket::new(config.burst_capacity, config.batches_per_second),
+        heartbeat_interval: Duration::from_secs_f64(config.heartbeat_seconds as f64 / 2.0),
+        last_sent_value: None,
+        next_heartbeat: Instant::now(),
+        pending: false,
+    };
+    let mut device = Device {
+        client,
+        config,
+        output,
+        sequence: SequenceCounter { last: 0 },
+        results: ResultCache::new(),
+        encode_buffer: Vec::with_capacity(512),
+    };
 
-    let (mut client, mut connection) = Client::new(
-        mqtt_options,
-        16,
-    );
-
-    let mut session_key: Option<[u8; 32]> = None;
-    let mut authenticated = false;
-    let mut pending_subscription: Option<PendingSubscription> = None;
-
-    let mut last_telemetry = Instant::now();
+    let mut connected = false;
+    let mut awaiting_suback = false;
+    let mut session_ready = false;
+    let mut reconnect_delay = Duration::from_secs(1);
 
     loop {
-        match connection.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(event)) => {
-                match event {
-                    Event::Incoming(Incoming::ConnAck(_)) => {
-                        // New MQTT connection = new SCADALGERIA auth session.
-                        session_key = None;
-                        authenticated = false;
-                        pending_subscription = Some(
-                            PendingSubscription::AuthenticationChallenge,
-                        );
+        let event = if connected {
+            match connection.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Err("rumqttc request channel closed".into()),
+            }
+        } else {
+            Some(connection.recv().map_err(|_| "rumqttc request channel closed")?)
+        };
 
-                        client.subscribe(
-                            CONFIGURATION.auth_challenge_topic,
-                            QoS::AtLeastOnce,
-                        )?;
+        match event {
+            Some(Ok(Event::Incoming(Incoming::ConnAck(_)))) => {
+                connected = true;
+                awaiting_suback = true;
+                println!("MQTTS connected as {client_id}; subscribing to commands");
+                device.client.subscribe(device.config.commands_topic.as_str(), QoS::AtLeastOnce)?;
+            }
 
-                        println!(
-                            "MQTT connected; waiting for a fresh SCADALGERIA challenge",
-                        );
+            Some(Ok(Event::Incoming(Incoming::SubAck(suback)))) if awaiting_suback => {
+                awaiting_suback = false;
+                let granted_qos1 = suback.return_codes.len() == 1
+                    && suback.return_codes[0] == SubscribeReasonCode::Success(QoS::AtLeastOnce);
+                if !granted_qos1 {
+                    return Err("Command subscription refused (does the API key have the 'Read commands' scope?)".into());
+                }
+                session_ready = true;
+                reconnect_delay = Duration::from_secs(1);
+                telemetry.last_sent_value = None; // re-send after every new session
+                println!("Session ready: telemetry and commands enabled");
+            }
+
+            Some(Ok(Event::Incoming(Incoming::Publish(publish)))) => {
+                if session_ready && publish.topic == device.config.commands_topic {
+                    // Never let a malformed packet stop the loop.
+                    if let Err(error) = device.handle_command(&publish.payload) {
+                        println!("Command packet dropped: {error}");
                     }
-
-                    Event::Incoming(Incoming::Publish(publish))
-                        if publish.topic == CONFIGURATION.auth_challenge_topic
-                            && pending_subscription.is_none()
-                            && !authenticated =>
-                    {
-                        let new_session_key = authenticate_with_scadalgeria(
-                            &mut client,
-                            &publish.payload,
-                        )?;
-
-                        session_key = Some(new_session_key);
-                        pending_subscription = Some(
-                            PendingSubscription::Commands,
-                        );
-                    }
-
-                    Event::Incoming(Incoming::SubAck(suback))
-                        if pending_subscription.is_some() =>
-                    {
-                        let exact_qos1_grant =
-                            suback.return_codes.len() == 1
-                            && matches!(
-                                suback.return_codes[0],
-                                SubscribeReasonCode::Success(QoS::AtLeastOnce)
-                            );
-
-                        if !exact_qos1_grant {
-                            return Err(
-                                "SCADALGERIA subscription was not granted at QoS 1".into(),
-                            );
-                        }
-
-                        match pending_subscription.take() {
-                            Some(PendingSubscription::AuthenticationChallenge) => {
-                                println!(
-                                    "Authentication challenge subscription granted at QoS 1",
-                                );
-                            }
-
-                            Some(PendingSubscription::Commands) => {
-                                authenticated = true;
-
-                                println!(
-                                    "SCADALGERIA session authenticated; telemetry and commands are enabled",
-                                );
-                            }
-
-                            None => {}
-                        }
-                    }
-
-                    Event::Incoming(Incoming::Publish(publish))
-                        if publish.topic == CONFIGURATION.commands_topic
-                            && authenticated =>
-                    {
-                        if let Some(key) = session_key.as_ref() {
-                            if let Err(error) = handle_scadalgeria_command(
-                                &mut client,
-                                key,
-                                &mut output,
-                                &publish.payload,
-                            ) {
-                                eprintln!(
-                                    "SCADALGERIA protocol error: {error}",
-                                );
-                            }
-                        }
-                    }
-
-                    _ => {}
                 }
             }
 
-            Ok(Err(connection_error)) => {
-                session_key = None;
-                authenticated = false;
-                pending_subscription = None;
+            Some(Ok(_)) | None => {}
 
-                eprintln!(
-                    "MQTT connection lost: {connection_error}; retrying with backoff",
-                );
-
-                std::thread::sleep(
-                    Duration::from_secs(2),
-                );
+            Some(Err(ConnectionError::ConnectionRefused(code))) => {
+                println!("MQTT CONNECT rejected: {code:?}");
+                if matches!(code, ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized) {
+                    return Err("Check the API-key secret, its scopes and its connection binding".into());
+                }
+                connected = false;
+                session_ready = false;
+                let wait = backoff_with_jitter(reconnect_delay);
+                println!("Retrying in {:.1} s", wait.as_secs_f64());
+                thread::sleep(wait);
+                reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(60));
             }
 
-            Err(RecvTimeoutError::Timeout) => {
-                // Normal. The timeout exists so the telemetry timer can run.
-            }
-
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(
-                    "rumqttc request channel disconnected".into(),
-                );
-            }
-        }
-
-        if (
-            authenticated
-            && last_telemetry.elapsed() >= Duration::from_secs(1)
-        ) {
-            if let Some(key) = session_key.as_ref() {
-                publish_digital_input_telemetry(
-                    &mut client,
-                    key,
-                    &input,
-                )?;
-
-                last_telemetry = Instant::now();
+            Some(Err(error)) => {
+                connected = false;
+                session_ready = false;
+                awaiting_suback = false;
+                let wait = backoff_with_jitter(reconnect_delay);
+                println!("MQTT disconnected: {error}; retrying in {:.1} s", wait.as_secs_f64());
+                thread::sleep(wait);
+                reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(60));
             }
         }
 
-        // One second is only the public example cadence. A production client
-        // must obey the copied configuration telemetryPolicy.
+        if session_ready {
+            if let Err(error) = device.service_telemetry(&input, &mut telemetry) {
+                println!("Telemetry not sent: {error}");
+            }
+        }
     }
 }

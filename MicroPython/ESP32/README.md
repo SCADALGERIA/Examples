@@ -1,335 +1,153 @@
 # MicroPython · ESP32 Direct Firmware
 
-🎯 **Target:** ESP32 · MicroPython 1.29.0  
+🎯 **Target:** ESP32 (ESP32_GENERIC) · MicroPython 1.29.0
 📄 **Companion source:** [`main.py`](main.py)
 
-📘 **Start here:** [SCADALGERIA Quick Start](https://github.com/Belalia-Industries/SCADALGERIA-Launch-Site/blob/main/docs/en/quick-start.mdx)
+📘 **Start here:** [SCADALGERIA Quick Start](https://scadalgeria.com) · shared contract in the [repository README](../../README.md)
+
+Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#what-scadalgeria-does-with-each-message).
+
+> ℹ️ This snippet speaks the current SCADALGERIA Direct Firmware protocol: MQTT 3.1.1 over TLS (MQTTS), the API-key secret as the CONNECT password, and MessagePack packet v2. Everything it needs is already frozen into the official MicroPython ESP32 firmware; nothing is installed with `mip`.
 
 ## 🚦 What the snippet demonstrates
 
 ```text
-local digital input di.input1
-        ↓
-encrypted MQTT telemetry
-        ↓
-SCADALGERIA platform
-        ↓
-encrypted do.output1 command
-        ↓
-validate + deduplicate + write local digital output
-        ↓
-encrypted command result
+GPIO4 switch  ──► di.input1  ──► telemetry (on change + heartbeat) ──► SCADALGERIA
+GPIO18 output ◄── do.output1 ◄── command ◄────────────────────────── SCADALGERIA
+                      │
+                      └──► command result ──────────────────────────► SCADALGERIA
 ```
 
-The file is intentionally a protocol/device-I/O snippet rather than a complete build project. Build manifests, Wi-Fi provisioning UI, service management, OTA, watchdog policy, and production secret provisioning belong in the surrounding application.
+## ▶️ Flash, upload and run
+
+### Prepare SCADALGERIA
+
+| | Step |
+|---|---|
+| <img src="../../docs/icons/connections.svg" width="20" alt="Connections"> | **Project → Connections → Add connection**: create a Direct Firmware connection. |
+| <img src="../../docs/icons/tags.svg" width="20" alt="Tags"> | **Tags**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output) on that connection. |
+| <img src="../../docs/icons/api-keys.svg" width="20" alt="API Keys"> | **Access → API Keys → Create API key**: pick the connection and the scopes **Send telemetry**, **Read commands** and **Acknowledge commands**. Keep the secret safe. |
+| <img src="../../docs/icons/copy-firmware.svg" width="20" alt="Copy firmware configuration"> | **Connections → your connection → Copy firmware configuration → Download JSON**, and put `scadalgeria-firmware.json` where the snippet expects it. |
+
+### Flash, upload and run
+
+1. Save the downloaded file as `scadalgeria-firmware.json` next to `main.py`.
+2. Flash MicroPython 1.29.0 (once per board) and upload the files:
+
+```bash
+python -m pip install esptool==5.7.0 mpremote==1.29.0
+
+# Firmware: https://micropython.org/download/ESP32_GENERIC/ (ESP32_GENERIC-20260824-v1.29.0.bin)
+esptool.py --port /dev/ttyUSB0 erase_flash
+esptool.py --port /dev/ttyUSB0 --baud 460800 write_flash 0x1000 ESP32_GENERIC-20260824-v1.29.0.bin
+
+# Wi-Fi is the surrounding firmware's job: put your own boot.py on the board, e.g.
+#   import network
+#   wlan = network.WLAN(network.STA_IF); wlan.active(True); wlan.connect("<ssid>", "<password>")
+mpremote cp boot.py :
+
+# API-key secret -> NVS (never in a file, the JSON or git)
+read -rs SCADALGERIA_API_KEY
+mpremote exec "import esp32; n = esp32.NVS('scada_secret'); n.set_blob('api_key', b'$SCADALGERIA_API_KEY'); n.commit()"
+unset SCADALGERIA_API_KEY
+
+mpremote cp scadalgeria-firmware.json :      # -> /scadalgeria-firmware.json
+mpremote cp main.py :                        # runs at every boot
+mpremote reset                               # or: mpremote run main.py  (live log)
+```
+
+On Windows use the COM port (`--port COM5`); the installed program may be called `esptool` instead of `esptool.py` (see the MicroPython download page). `mpremote` finds the board automatically; pass `connect COM5` / `connect /dev/ttyUSB0` first if several are attached.
+
+The firmware waits for Wi-Fi and for an NTP time sync before it opens the TLS connection: certificate validation, sequence numbers and command expiry all need UTC time.
+
+## ✅ Expected output
+
+```text
+MQTTS connected as <ClientId>; subscribing to commands
+Session ready: telemetry and commands enabled
+Telemetry sent: di.input1=0
+Command applied: do.output1=1
+Command rejected: Command expired
+```
+
+- `Telemetry sent` appears when the input changes and at every heartbeat; `di.input1` follows the switch in SCADALGERIA.
+- Writing `do.output1` in SCADALGERIA switches the output, logs `Command applied`, and the command shows as succeeded.
+- A command the device refuses logs `Command rejected: <reason>` and shows as failed in SCADALGERIA with that reason.
+
+## 🩺 Troubleshooting
+
+| What you see | What to check |
+|---|---|
+| `CONNECT rejected` (return code 4 or 5) and the client stops | The API-key secret is complete and not revoked, the key is for this connection, and it has the three scopes. Restart after fixing it. |
+| `Command subscription refused` | The API key needs the **Read commands** scope. |
+| TLS or certificate errors, connection attempts that keep failing | The device clock is synchronized, `scadalgeria-firmware.json` is the unmodified download for this connection, and outbound TCP 8883 to `mqtt.scadalgeria.com` is allowed. |
+| `Reconnecting in …` / `Retrying in …` | Normal after a network drop or while the server is busy: the client retries by itself, waiting up to 60 s. |
+| `Command rejected: Command expired` | The command arrived after its expiry: check the device clock and the connection quality. |
+| `Command rejected: Command requires operator confirmation` | Confirm the command in SCADALGERIA. |
+| `Command rejected: Unsupported command address` | The command targets a tag other than `do.output1`. |
+| `Telemetry sent` but the tag does not change | `di.input1` exists on this connection as Boolean **Input**, and only one client runs per connection. |
+| The client stops at startup with a configuration error | The file is missing, in the wrong place or edited: download it again. |
+| Stuck at `Waiting for Wi-Fi (connect it in boot.py)...` or repeated `NTP sync failed` | `boot.py` connects Wi-Fi, and an NTP server is reachable. |
 
 ## 🧩 Source walkthrough
 
-Every source file deliberately follows the same nine-stage layout so you can move between languages without relearning the integration structure:
+1. **Imports** — `umqtt.simple`, `ssl`, `ntptime`, `esp32`, `machine`; all frozen into the firmware.
+2. **Copied configuration + secret** — validate the v3 JSON once, keep only host/port/CA/username/topics/policy as bytes; the secret comes from NVS.
+3. **Local digital I/O** — read GPIO4, write GPIO18.
+4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)` with no flash writes (ESP32's 2000 epoch converted to Unix ms); 64-slot ring + dict index for O(1) dedupe.
+5. **TLS + MQTT session** — `ssl.SSLContext` with `CERT_REQUIRED`, CA PEM loaded from memory, hostname verified, MQTT 3.1.1, CleanSession, password = secret; waits for Wi-Fi + NTP.
+6. **Packet codec** — in-file MessagePack: the telemetry packet is a fixed bytearray patched in place; results go into one preallocated buffer; the decoder accepts every MessagePack type and skips the Timestamp extension.
+7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, integer token bucket from the copied policy, pending flag instead of a queue.
+8. **Commands** — callback parks the payload in a 4-slot inbox; main loop: decode → dedupe → validate → actuate → cache → result.
+9. **Lifecycle** — CONNACK 4/5 and SUBACK 0x80 stop; everything else reconnects with 1–60 s backoff + jitter; main loop.
 
-1. **Imports** — runtime, MQTT, MessagePack, cryptography, and GPIO dependencies.
-2. **Connection Copy JSON + API-key secret** — parse the non-secret copied configuration, validate it, generate the active-session ClientId, and load the secret separately.
-3. **Local digital I/O** — read `di.input1` and write `do.output1`.
-4. **Durable device state** — replay `Seq` and command-result deduplication state.
-5. **Authentication cryptography + session state** — challenge proof, HKDF session key, and reconnect invalidation.
-6. **MessagePack DTOs + AES-GCM envelope** — byte-for-byte SCADALGERIA wire helpers.
-7. **MQTT helpers + authentication + telemetry** — challenge promotion and encrypted input publication.
-8. **Command validation + local actuation + result** — decrypt, validate, deduplicate, actuate, and publish the cached result.
-9. **MQTT lifecycle + reconnect** — MQTT 3.1.1 setup, reconnect behavior, re-authentication, and main loop.
+### Why an in-file MessagePack codec?
 
-The examples are intentionally **readable rather than code-golfed**. Small helpers and explanatory comments are retained where they make a protocol invariant, safety rule, or recovery rule easier to audit.
-
-## 🧭 SCADALGERIA Direct Firmware wire contract
-
-| Item | Required value |
-|---|---|
-| Broker | `mqtt.broker.host` from the copied JSON |
-| Port / transport | `mqtt.broker.port` + `mqtt.broker.transport` from the copied JSON |
-| MQTT | **3.1.1** only |
-| Session | `CleanSession=true` |
-| QoS | `1` for auth, telemetry, commands, results |
-| MQTT password | Empty — **never put the API-key token here** |
-| Authentication | HMAC-SHA256 challenge/response |
-| Session key | HKDF-SHA256, info `SCADA-ENC-v1`, 32 bytes |
-| Payload encryption | AES-256-GCM, random 12-byte nonce, 16-byte tag |
-| AAD | `UInt64BE(Seq) || UInt64BE(TsUnixMs)` |
-| Serialization | MessagePack positional arrays matching numeric `[Key(n)]` DTOs |
-
-The Direct Firmware MQTT endpoint is plain TCP. AES-GCM protects the application payload, **not** MQTT metadata. For production deployments, restrict TCP 1883 to approved client networks or place the MQTT path inside an approved private tunnel/VPN. Do not assume `8883`/MQTTS is currently available.
-
-### Public provisioning workflow: Copy JSON + separate API key
-
-Start with the **[SCADALGERIA Quick Start](https://github.com/Belalia-Industries/SCADALGERIA-Launch-Site/blob/main/docs/en/quick-start.mdx)**, then provision this example as follows:
-
-1. Create the Direct Firmware Connection and define the two tags used by this example: `di.input1` as a Boolean **Input** and `do.output1` as a Boolean **Output**.
-2. Create one source-bound API key for that Connection. The full bidirectional example needs these scopes:
-
-```json
-{
-  "scopes": [
-    "connections:read",
-    "ingest:write",
-    "commands:read",
-    "commands:ack"
-  ]
-}
-```
-
-3. In the Connection actions, choose **Copy firmware configuration → Copy JSON**.
-4. Save that non-secret JSON unchanged as `scadalgeria-connection.json` (or the target-specific path documented below).
-5. Supply the **full API-key secret separately**. Never add it to the copied JSON, source control, logs, MQTT password, or screenshots. The secret must belong to the API key identified by the copied `identity.keyId`; a secret from another key will not authenticate this manifest.
-
-The copied document is the configuration authority. The examples read these fields directly rather than asking you to manually copy broker/topic/identity constants into source code:
-
-> 🔒 **Configuration privacy:** The copied JSON intentionally contains no API-key secret, but it can contain environment-specific identifiers, tag names, and connection metadata. Do not publish a real production copy. The JSON shown in this repository uses placeholders only.
-
-```json
-{
-  "schema": "scadalgeria.direct-firmware.connection",
-  "schemaVersion": 1,
-  "connection": {
-    "sourceId": "...",
-    "enabled": true
-  },
-  "identity": {
-    "keyId": "..."
-  },
-  "mqtt": {
-    "protocol": "3.1.1",
-    "cleanSession": true,
-    "broker": {
-      "host": "...",
-      "port": 1883,
-      "transport": "tcp"
-    },
-    "clientIdRequirement": "unique-per-active-session",
-    "username": "...",
-    "topics": {
-      "authenticationChallenge": ".../{clientId}/auth/challenge",
-      "authenticationResponse": ".../{clientId}/auth/response",
-      "telemetry": ".../tags",
-      "commands": ".../commands",
-      "commandResults": ".../commands/result"
-    },
-    "qos": {
-      "telemetry": 1,
-      "commands": 1,
-      "commandResults": 1
-    }
-  },
-  "authentication": { "scheme": "HMAC-SHA256" },
-  "encryption": {
-    "scheme": "AES-256-GCM",
-    "sessionKeyDerivation": {
-      "algorithm": "HKDF-SHA256",
-      "info": "SCADA-ENC-v1"
-    }
-  },
-  "tags": [
-    { "address": "di.input1", "dataType": "Boolean", "direction": "Input" },
-    { "address": "do.output1", "dataType": "Boolean", "direction": "Output" }
-  ],
-  "secrets": {
-    "apiKeySecretIncluded": false
-  }
-}
-```
-
-> 🔐 **Configuration is not the credential.** The copied JSON contains the key **ID**, username, topics, protocol/policy metadata, and tags, but not the API-key **secret**. The secret is the HMAC/HKDF root key and remains a separate provisioning input.
-
-### Client ID and authentication topics
-
-The copied configuration intentionally contains authentication topic **templates** with `{clientId}` and declares `clientIdRequirement: "unique-per-active-session"`.
-
-Each example therefore:
-
-```text
-1. generates one cryptographically random ClientId for the running client instance;
-2. replaces exactly one {clientId} placeholder in authenticationChallenge;
-3. replaces exactly one {clientId} placeholder in authenticationResponse;
-4. uses telemetry, commands, and commandResults exactly as copied;
-5. never reconstructs tenant/project/source topic paths itself.
-```
-
-A reconnect by the same running client may reuse its generated ClientId; two simultaneously active clients must not share a ClientId.
-
-### Storage used by this MicroPython snippet
-
-- Copy JSON: `/scadalgeria-connection.json`
-- API-key secret: `esp32.NVS("scada_secret")`, blob key `api_key`
-- The snippet reads the public JSON with `ujson` and the secret with `NVS.get_blob()`.
-
-## 🔐 Authentication and encryption, byte-for-byte
-
-Challenge payload:
-
-```text
-[ ServerNonce:bin16, ExpiresAtUnixMs:int64 ]
-```
-
-Proof:
-
-```text
-ClientNonce = CSPRNG(16)
-Auth = HMAC-SHA256(
-    key     = UTF8(fullApiKeyToken),
-    message = ServerNonce || ClientNonce || UTF8(ClientId)
-)
-```
-
-Response payload:
-
-```text
-[ ClientNonce:bin16, Auth:bin32 ]
-```
-
-Session key:
-
-```text
-HKDF-SHA256(
-    IKM    = UTF8(fullApiKeyToken),
-    salt   = ServerNonce || ClientNonce,
-    info   = UTF8("SCADA-ENC-v1"),
-    length = 32
-)
-```
-
-Encrypted envelope:
-
-```text
-[ KeyId, Nonce:bin12, Ciphertext:bin, GcmTag:bin16, Seq:uint64, TsUnixMs:uint64 ]
-```
-
-Use a **fresh cryptographically random 12-byte GCM nonce** for every envelope. Never reuse a `(session key, nonce)` pair. `Seq` is a different control: it is the monotonically increasing device→platform replay sequence and must survive reconnects/reboots/power loss.
-
-## 📡 Payloads used by this example
-
-Digital input telemetry is sent as numeric `0.0` / `1.0` with Good quality:
-
-```text
-TagFrameBatchDto = [ Frames, TraceId|null, 1 ]
-TagFrameDto      = [ "di.input1", ValNum, null, 0, 192 ]
-```
-
-`TsUnixMs=0` inside the tag frame asks the platform to stamp capture time for Direct Firmware. The **outer envelope timestamp must still be current UTC milliseconds**.
-
-The output command is expected on `do.output1`:
-
-```text
-CommandDto = [
-  Id, TagAddress, Value, Timestamp, ExpiryEpochSeconds,
-  LeasedUntil|null, TraceId|null,
-  RequiresConfirmation, Confirmed, 2
-]
-```
-
-The snippet rejects expired/unconfirmed/unsupported commands, writes only `0` or `1`, and sends:
-
-```text
-CommandResultDto = [ CommandId, Success, ErrorMessage|null, Data|null, 1 ]
-```
-
-The same command `Id` can be delivered more than once. This example caches a final result so ordinary redelivery is answered without repeating the handler. The demonstrated output is an **idempotent set-state operation** (`0`/`1`). For a non-idempotent physical action, a result cache alone cannot guarantee exactly-once behavior across a power loss between actuation and persistence; use a durable command journal/state machine and reconcile an incomplete operation before accepting redelivery.
-
-## ⚠️ Warnings: Platform rejection / abuse rules to design around
-
-| Bad client behavior | Expected consequence |
-|---|---|
-| MQTT 5, `CleanSession=false`, malformed canonical identity | CONNECT rejection |
-| Subscribing to command/wildcard topics before auth | subscription rejection / disconnect |
-| Invalid, expired, revoked, wrong-source key | authorization failure |
-| Wrong HMAC proof / malformed auth response / expired challenge | auth failure / disconnect |
-| Wrong tenant/project/source topic | source-identity ACL violation |
-| Wrong envelope `KeyId`, bad GCM tag, malformed envelope | crypto rejection; repeated abuse can disconnect |
-| Reset/replayed `Seq` or stale outer timestamp | replay/stale drop |
-| Unknown tag, duplicate address, invalid quality/type/range, reserved `$sys.*` | atomic telemetry batch rejection |
-| Sustained rate/burst excess | rate-limit drops, then abuse disconnect/cooldown |
-| Tight reconnect loop | avoid; use exponential backoff + jitter |
-
-A local MQTT `publish()`/PUBACK only proves MQTT transport progress. It does **not** prove the platform accepted the telemetry semantically. Use platform readback/observability when validating an integration.
-
+The device only ever sends two fixed shapes and receives one. A ~200-line codec avoids a third-party package and lets the hot path run without building lists: the telemetry packet is a 48-byte `bytearray` whose Sequence, Timestamp and float64 value are overwritten with `struct.pack_into`. The only per-message allocations left are MicroPython's 64-bit integers (Sequence and Timestamp exceed the 31-bit small-int range). The decoder understands every MessagePack type, skips maps, bin and ext values (the command Timestamp, type -1, arrives as fixext4, fixext8 or ext8 with length 12) and rejects truncated or trailing data.
 
 ## 📦 Runtime and package versions
 
-| Component | Version | Official documentation |
+| Component | Version | Documentation |
 |---|---:|---|
-| MicroPython | **1.29.0** | [release](https://github.com/micropython/micropython/releases/tag/v1.29.0) · [ESP32 downloads](https://micropython.org/download/ESP32_GENERIC/) |
-| `umqtt.simple` | **1.8.1** | [source](https://github.com/micropython/micropython-lib/tree/master/micropython/umqtt.simple) · [manifest](https://github.com/micropython/micropython-lib/blob/master/micropython/umqtt.simple/manifest.py) |
-| `micropython-msgpack` / `umsgpack` | **0.1** | [source](https://github.com/peterhinch/micropython-msgpack) · [package metadata](https://github.com/peterhinch/micropython-msgpack/blob/master/package.json) |
-| `scada_crypto` native module | local adapter defined below | [MicroPython external C modules](https://docs.micropython.org/en/latest/develop/cmodules.html) · [ESP-IDF mbedTLS](https://docs.espressif.com/projects/esp-idf/en/latest/api-reference/protocols/mbedtls.html) |
+| MicroPython (ESP32_GENERIC) | **1.29.0** | [download](https://micropython.org/download/ESP32_GENERIC/) · [ssl docs](https://docs.micropython.org/en/v1.29.0/library/ssl.html) |
+| umqtt.simple (frozen in 1.29.0) | **1.8.0** | [micropython-lib](https://github.com/micropython/micropython-lib/tree/master/micropython/umqtt.simple) |
+| ssl wrapper (frozen in 1.29.0) | **0.2.1** | [micropython-lib](https://github.com/micropython/micropython-lib/tree/master/python-stdlib/ssl) |
+| ntptime (frozen in 1.29.0) | **0.2.0** | [micropython-lib](https://github.com/micropython/micropython-lib/tree/master/micropython/net/ntptime) |
+| mpremote (host tool) | **1.29.0** | [PyPI](https://pypi.org/project/mpremote/1.29.0/) |
+| esptool (host tool) | **5.7.0** | [PyPI](https://pypi.org/project/esptool/5.7.0/) |
 
-Install MicroPython **1.29.0**, `umqtt.simple` **1.8.1**, and `micropython-msgpack`/`umsgpack` **0.1** using the MicroPython package workflow appropriate to your firmware image. The snippet also requires the small native `scada_crypto` module described below because stock MicroPython does not expose the AES-GCM/HKDF API required by the SCADALGERIA Direct Firmware protocol.
-
-## 🧩 Package APIs used by the snippet
-
-The following signatures are the concrete API shapes used by this example (or the small adapter contract the snippet defines when a package does not provide a SCADALGERIA-specific helper).
+## 🧩 Package APIs used
 
 ```python
-ujson.load(file) -> dict
-esp32.NVS("scada_secret").get_blob("api_key", bytearray) -> int
-MQTTClient(client_id, server, port=1883, user=username, password=b"", keepalive=60)
-MQTTClient.connect(clean_session=True)
-MQTTClient.set_callback(callback)
-MQTTClient.subscribe(topic, qos=1)
-MQTTClient.publish(topic, msg, retain=False, qos=1)
-MQTTClient.check_msg()
-
-umsgpack.dumps(value) -> bytes
-umsgpack.loads(payload: bytes) -> object
-
-# scada_crypto native adapter required by this example:
-hmac_sha256(key: bytes, data: bytes) -> bytes
-hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes
-aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> (ciphertext: bytes, tag16: bytes)
-aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, tag16: bytes, aad: bytes) -> bytes
-
-machine.Pin(4, Pin.IN, Pin.PULL_UP).value() -> 0 | 1
-machine.Pin(18, Pin.OUT).value(0 | 1)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.verify_mode = ssl.CERT_REQUIRED          # micropython-lib's wrapper defaults to CERT_NONE
+ctx.load_verify_locations(cadata=ca_pem)     # PEM bytes accepted as-is (DER also works)
+MQTTClient(client_id, host, port=..., user=..., password=..., keepalive=60, ssl=ctx)
+MQTTClient.connect(clean_session=True, timeout=20)    # wraps with server_hostname=host; raises MQTTException(code)
+MQTTClient.subscribe(topic, qos=1)                    # raises MQTTException(0x80) on refusal
+MQTTClient.publish(topic, msg, retain=False, qos=1)   # blocks until PUBACK
+MQTTClient.check_msg(); MQTTClient.ping(); MQTTClient.set_callback(cb)
+ntptime.settime(); time.time_ns(); time.gmtime(0)     # epoch year 2000 on ESP32
+esp32.NVS("scada_secret").get_blob("api_key", buf) -> int
+struct.pack_into(">Q", buf, offset, value)
 ```
 
 ## 🔌 Digital I/O target
 
-ESP32: GPIO **4** input using the internal pull-up, switch to GND, active-low; GPIO **18** output. A pressed/closed input is published as `di.input1=1`. Use GPIO18 only for an LED/resistor or a properly isolated/level-shifted interface.
+ESP32: GPIO **4** input with the internal pull-up, switch to GND, active-low (a closed switch is published as `di.input1=1`); GPIO **18** output. Drive only an LED with a resistor or a properly isolated / level-shifted interface from GPIO18.
 
-## 🧩 MicroPython-specific crypto requirement
+## 🧠 Memory notes
 
-⚠️ **Do not replace AES-GCM with CBC/CTR or omit the authentication tag.** The current SCADALGERIA Direct Firmware wire requires AES-256-GCM and HKDF-SHA256. Stock MicroPython's commonly available AES surface is not a drop-in implementation of this contract. The example therefore defines a tiny `scada_crypto` native-module interface. Implement those four functions with ESP-IDF/mbedTLS in your firmware build, or use another reviewed native module that provides the exact same cryptographic semantics.
-
-`umqtt.simple` declares version **1.8.1** in the current `micropython-lib` manifest. `micropython-msgpack` declares package version **0.1** in its package metadata. The runtime itself is pinned to stable MicroPython 1.29.0.
-
-> ⚠️ **`umqtt.simple` SUBACK limitation:** version 1.8.1 raises on a rejected MQTT 3.1.1 subscription (`0x80`) but its public `subscribe()` API does not return the granted QoS byte. SCADALGERIA currently grants QoS 1 for these exact device topics, so this MicroPython snippet treats a non-rejected `subscribe(..., qos=1)` as the promotion gate. If you replace the MQTT client with one that exposes SUBACK details, require the grant to be exactly QoS 1 as the other examples do.
-
-
-## ✅ Recommended device flow
-
-```text
-1. Load Connection Copy JSON + separately protected API key
-2. Restore durable outgoing Seq and command-result cache
-3. Connect MQTT 3.1.1 with CleanSession=true
-4. Subscribe ONLY to authChallenge at QoS 1
-5. Validate challenge expiry
-6. Create ClientNonce + HMAC proof; derive session key
-7. Publish authResponse at QoS 1
-8. Subscribe to exact commands topic at QoS 1
-9. Read di.input1 and publish encrypted telemetry
-10. On command: validate schema/address/expiry/confirmation
-11. Return cached result if command ID was already executed
-12. Otherwise write do.output1 once, durably remember result, publish result
-13. On reconnect: discard session key, repeat auth; DO NOT reset Seq
-```
-
+- `scadalgeria-firmware.json` contains the CA certificate PEM (~2 KB). It is parsed once at boot; only the needed fields are kept, the PEM is handed to mbedTLS (which keeps its own parsed copy) and then released.
+- Fixed buffers: the 48-byte telemetry packet, a ~1.2 KB result buffer, a 64-slot result cache and a 4-slot command inbox — nothing grows after boot except short-lived decode objects.
+- The TLS session itself (mbedTLS record buffers and handshake) needs far more RAM than the CA; run this on a clean boot and keep large allocations out of the same firmware, or use a board with PSRAM.
 
 ## 🛡️ Production remarks
 
-- Store the root API token in the strongest secret storage available on the target; never log it, put it in MQTT topics, telemetry, URLs, crash dumps, or the MQTT password.
-- Persist `Seq` **before** using it for a new logical device→platform message. Skipping a number after a crash is safe; reusing a number is not.
-- On **every MQTT reconnect**, clear the authenticated flag and old session key, repeat challenge authentication, and derive a new session key; never reuse ciphertext or a previous session key across sessions.
-- Port `1883` is plain TCP in the Direct Firmware endpoint. Payloads are application-encrypted, but MQTT metadata is visible; production deployments should restrict device egress/source IPs or use an approved private tunnel or use an approved private tunnel/VPN when transport-level protection is required.
-- Keep UTC synchronized. Authentication challenge expiry and the encrypted envelope replay window are time-sensitive.
-- Enforce `telemetryPolicy` from the copied connection configuration: batch size, rate, burst, payload size, and clock-skew limits must be treated as authoritative.
-- Bound offline telemetry queues. Do not reconnect and dump an unlimited backlog at the broker.
-- Use exact topics from the copied connection configuration; do not subscribe to `#` or cross-source topics.
-- Back off reconnect/auth failures exponentially with jitter. Repeated invalid proofs, crypto failures, ACL violations, and rate abuse are observable security signals.
-- If an API key has an IP allowlist, NAT/VPN/cellular egress changes can correctly cause authorization failure.
-
-
+- Provision the secret into NVS at the factory or through your own secure provisioning; never in git, logs, the JSON or `main.py`. Consider ESP32 flash encryption so NVS is not readable from a dumped flash.
+- NTP is mandatory: TLS validation, sequence numbers and command expiry depend on UTC time. `ntptime` uses `pool.ntp.org` by default; set `ntptime.host` for a private server.
+- `umqtt.simple` blocks while it waits for a PUBACK, and its sockets have no read timeout after the connect. Run a `machine.WDT` in production so a stalled link resets the board.
+- `umqtt.simple` only reports a SUBACK refusal (0x80); it does not expose the granted QoS.
+- The command-result cache is in RAM. That is safe for this idempotent set-state output; a non-idempotent actuator needs a durable command journal.
+- Run one client per connection: when a second client connects with the same API key, it takes over and the first one is disconnected.
+- A successful PUBACK proves MQTT delivery only. Check the tag value in SCADALGERIA to confirm the platform accepted the data.

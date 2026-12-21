@@ -4,11 +4,10 @@
 // current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
 // packet v2):
 //
-//   1. Load the copied firmware configuration (schema v3) and the separately
-//      supplied API-key secret.
+//   1. Load the firmware configuration file (schema v4); it already contains the API key.
 //   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
 //      copied CA.
-//   3. Authenticate with the CONNECT password (the API-key secret).
+//   3. Authenticate with the CONNECT password (the API key from the file).
 //   4. Subscribe to the exact commands topic at QoS 1.
 //   5. Publish the digital input on change and as a heartbeat, within the
 //      copied telemetry policy.
@@ -73,33 +72,35 @@ type AnyError = Box<dyn Error + Send + Sync>;
 
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration → Download JSON
-//   saves the non-secret "scadalgeria-firmware.json":
+//   saves "scadalgeria-firmware.json":
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
-// The API-key secret is never in that file. It is the MQTT CONNECT password
-// and comes from the SCADALGERIA_API_KEY environment variable.
+// The file contains the API key, so keep it private: never commit, log or share it.
 // ============================================================================
 
 const CONFIG_SCHEMA: &str = "scadalgeria.direct-firmware.provisioning";
-const CONFIG_SCHEMA_VERSION: u64 = 3;
+const CONFIG_SCHEMA_VERSION: u64 = 4;
 
 const INPUT_TAG_ADDRESS: &str = "di.input1";
 const OUTPUT_TAG_ADDRESS: &str = "do.output1";
 
 /// Everything the device needs, resolved and validated once at startup.
+/// Debug is implemented by hand below so the API key is never printed.
 struct Configuration {
     host: String,
     port: u16,
     ca_pem: String,
     username: String,
+    password: String, // the API key; never print or log it
     telemetry_topic: String,
     commands_topic: String,
     results_topic: String,
@@ -111,7 +112,39 @@ struct Configuration {
 fn require_text(mapping: &JsonValue, key: &str) -> Result<String, AnyError> {
     match mapping.get(key).and_then(JsonValue::as_str) {
         Some(value) if !value.is_empty() => Ok(value.to_string()),
-        _ => Err(format!("Copied configuration field '{key}' is missing or empty").into()),
+        _ => Err(format!("Copied configuration field '{key}' is missing or empty; download the configuration again").into()),
+    }
+}
+
+// SCADALGERIA API keys are 1 to 512 characters with no line breaks; the broker
+// receives the value verbatim as the MQTT CONNECT password.
+const PASSWORD_MAX_CHARACTERS: usize = 512;
+
+fn require_password(mapping: &JsonValue) -> Result<String, AnyError> {
+    match mapping.get("password").and_then(JsonValue::as_str) {
+        Some(value)
+            if (1..=PASSWORD_MAX_CHARACTERS).contains(&value.chars().count())
+                && !value.contains(['\r', '\n', '\0']) =>
+        {
+            Ok(value.to_string())
+        }
+        _ => Err("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again".into()),
+    }
+}
+
+/// Hand-written Debug (no derive) so {:?} never prints the API key.
+impl std::fmt::Debug for Configuration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Configuration")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("telemetry_topic", &self.telemetry_topic)
+            .field("commands_topic", &self.commands_topic)
+            .field("results_topic", &self.results_topic)
+            .finish_non_exhaustive()
     }
 }
 
@@ -148,7 +181,7 @@ fn load_configuration() -> Result<Configuration, AnyError> {
     if document.get("schema").and_then(JsonValue::as_str) != Some(CONFIG_SCHEMA)
         || document.get("schemaVersion").and_then(JsonValue::as_u64) != Some(CONFIG_SCHEMA_VERSION)
     {
-        return Err("Unsupported configuration; copy it again from SCADALGERIA (schema v3)".into());
+        return Err("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)".into());
     }
 
     let empty = JsonValue::Null;
@@ -166,7 +199,7 @@ fn load_configuration() -> Result<Configuration, AnyError> {
     }
     let ca_pem = require_text(broker, "caCertificatePem")?;
     if !ca_pem.contains("-----BEGIN CERTIFICATE-----") {
-        return Err("The copied CA certificate is missing".into());
+        return Err("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again".into());
     }
 
     require_tag(tags, INPUT_TAG_ADDRESS, "Input")?;
@@ -179,6 +212,7 @@ fn load_configuration() -> Result<Configuration, AnyError> {
         port: port as u16,
         ca_pem,
         username: require_text(broker, "username")?,
+        password: require_password(broker)?,
         telemetry_topic: require_text(topics, "telemetry")?,
         commands_topic: require_text(topics, "commands")?,
         results_topic: require_text(topics, "commandResults")?,
@@ -186,13 +220,6 @@ fn load_configuration() -> Result<Configuration, AnyError> {
         burst_capacity: require_positive_int(policy, "burstCapacity")?,
         heartbeat_seconds: require_positive_int(policy, "heartbeatTimeoutSeconds")?,
     })
-}
-
-fn required_secret(name: &str) -> Result<String, AnyError> {
-    match env::var(name) {
-        Ok(value) if !value.is_empty() => Ok(value),
-        _ => Err(format!("Missing required secret: {name}").into()),
-    }
 }
 
 /// One cryptographically random ClientId per running process; reused on reconnect.
@@ -326,18 +353,18 @@ impl ResultCache {
 //   MQTT 3.1.1 (rumqttc v4 client), CleanSession=true, keep-alive 60 s
 //   TLS 1.2+ (rustls) trusting only the copied CA, loaded from memory;
 //   rustls verifies the certificate against mqtt.host
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // There is no plaintext fallback and no "insecure" switch.
 // ============================================================================
 
 const MAX_PACKET_BYTES: usize = 1_048_576;
 
-fn build_mqtt_options(config: &Configuration, client_id: &str, api_key_secret: &str) -> MqttOptions {
+fn build_mqtt_options(config: &Configuration, client_id: &str) -> MqttOptions {
     let mut options = MqttOptions::new(client_id, config.host.as_str(), config.port);
     options.set_clean_session(true);
     options.set_keep_alive(Duration::from_secs(60));
-    options.set_credentials(config.username.as_str(), api_key_secret);
+    options.set_credentials(config.username.as_str(), config.password.as_str());
     options.set_max_packet_size(MAX_PACKET_BYTES, MAX_PACKET_BYTES);
     options.set_transport(Transport::tls_with_config(TlsConfiguration::Simple {
         ca: config.ca_pem.as_bytes().to_vec(),
@@ -711,11 +738,10 @@ fn backoff_with_jitter(delay: Duration) -> Duration {
 
 fn main() -> Result<(), AnyError> {
     let config = load_configuration()?;
-    let api_key_secret = required_secret("SCADALGERIA_API_KEY")?;
     let client_id = create_client_id();
     let (input, output) = initialize_digital_io()?;
 
-    let options = build_mqtt_options(&config, &client_id, &api_key_secret);
+    let options = build_mqtt_options(&config, &client_id);
     let (client, mut connection) = Client::new(options, 16);
 
     let mut telemetry = TelemetryState {
@@ -785,7 +811,7 @@ fn main() -> Result<(), AnyError> {
             Some(Err(ConnectionError::ConnectionRefused(code))) => {
                 println!("MQTT CONNECT rejected: {code:?}");
                 if matches!(code, ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized) {
-                    return Err("Check the API-key secret, its scopes and its connection binding".into());
+                    return Err("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection".into());
                 }
                 connected = false;
                 session_ready = false;

@@ -5,11 +5,10 @@
  * the current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
  * packet v2):
  *
- *   1. Load the copied firmware configuration (schema v3) and the separately
- *      supplied API-key secret.
+ *   1. Load the firmware configuration file (schema v4); it already contains the API key.
  *   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
  *      copied CA (loaded from memory) and the broker host name.
- *   3. Authenticate with the CONNECT password (the API-key secret).
+ *   3. Authenticate with the CONNECT password (the API key from the file).
  *   4. Subscribe to the exact commands topic at QoS 1.
  *   5. Publish the digital input on change and as a heartbeat, within the
  *      copied telemetry policy.
@@ -24,7 +23,8 @@
  *
  * This is a protocol + GPIO reference, not a complete deployment. The
  * surrounding application owns service management, watchdogs, network
- * provisioning, OTA, secret provisioning, and production diagnostics.
+ * provisioning, OTA, secure storage of the configuration file, and production
+ * diagnostics.
  */
 
 
@@ -84,23 +84,23 @@ import java.util.concurrent.ThreadLocalRandom;
 public final class Main {
 
     // ========================================================================
-    // STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+    // STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
     //
     //   Connections → your connection → Copy firmware configuration → Download JSON
-    //   saves the non-secret "scadalgeria-firmware.json":
+    //   saves "scadalgeria-firmware.json":
     //
-    //       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+    //       mqtt.host / mqtt.port / mqtt.caCertificatePem
+    //       mqtt.username / mqtt.password (the API key)
     //       mqtt.topics.telemetry / commands / commandResults
     //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
     //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
     //       tags[] = { address, dataType, direction [, sourceAddress] }
     //
-    // The API-key secret is never in that file. It is the MQTT CONNECT password
-    // and comes from the SCADALGERIA_API_KEY environment variable.
+    // The file contains the API key, so keep it private: never commit, log or share it.
     // ========================================================================
 
     private static final String CONFIG_SCHEMA = "scadalgeria.direct-firmware.provisioning";
-    private static final int CONFIG_SCHEMA_VERSION = 3;
+    private static final int CONFIG_SCHEMA_VERSION = 4;
 
     private static final String INPUT_TAG_ADDRESS = "di.input1";
     private static final String OUTPUT_TAG_ADDRESS = "do.output1";
@@ -110,18 +110,40 @@ public final class Main {
         int port,
         String caCertificatePem,
         String username,
+        String password,
         String telemetryTopic,
         String commandsTopic,
         String resultsTopic,
         int batchesPerSecond,
         int burstCapacity,
         int heartbeatSeconds
-    ) {}
+    ) {
+        // Records print every component by default; keep the API key out of logs.
+        @Override
+        public String toString() {
+            return "Configuration[host=" + host + ", port=" + port + ", username=" + username
+                + ", password=***, telemetryTopic=" + telemetryTopic + ", commandsTopic=" + commandsTopic
+                + ", resultsTopic=" + resultsTopic + "]";
+        }
+    }
+
+    // SCADALGERIA API keys are 1 to 512 characters with no line breaks; the broker
+    // receives the value verbatim as the MQTT CONNECT password.
+    private static final int PASSWORD_MAX_CHARACTERS = 512;
+
+    private static String requirePassword(JsonNode broker) {
+        JsonNode value = broker.path("password");
+        String password = value.isTextual() ? value.asText() : "";
+        if (password.isEmpty() || password.length() > PASSWORD_MAX_CHARACTERS
+            || password.indexOf('\r') >= 0 || password.indexOf('\n') >= 0 || password.indexOf('\0') >= 0)
+            throw new IllegalStateException("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
+        return password;
+    }
 
     private static String requireText(JsonNode parent, String key) {
         JsonNode value = parent.path(key);
         if (!value.isTextual() || value.asText().isEmpty())
-            throw new IllegalStateException("Copied configuration field '" + key + "' is missing or empty");
+            throw new IllegalStateException("Copied configuration field '" + key + "' is missing or empty; download the configuration again");
         return value.asText();
     }
 
@@ -154,7 +176,7 @@ public final class Main {
         if (!CONFIG_SCHEMA.equals(root.path("schema").textValue())
             || !root.path("schemaVersion").isInt()
             || root.path("schemaVersion").intValue() != CONFIG_SCHEMA_VERSION)
-            throw new IllegalStateException("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+            throw new IllegalStateException("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
 
         JsonNode broker = root.path("mqtt");
         JsonNode topics = broker.path("topics");
@@ -168,7 +190,7 @@ public final class Main {
             throw new IllegalStateException("The copied port is not an MQTTS port");
         String caPem = requireText(broker, "caCertificatePem");
         if (!caPem.contains("-----BEGIN CERTIFICATE-----"))
-            throw new IllegalStateException("The copied CA certificate is missing");
+            throw new IllegalStateException("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
 
         requireTag(tags, INPUT_TAG_ADDRESS, "Input");
         requireTag(tags, OUTPUT_TAG_ADDRESS, "Output");
@@ -179,6 +201,7 @@ public final class Main {
             port,
             caPem,
             requireText(broker, "username"),
+            requirePassword(broker),
             requireText(topics, "telemetry"),
             requireText(topics, "commands"),
             requireText(topics, "commandResults"),
@@ -188,15 +211,7 @@ public final class Main {
         );
     }
 
-    private static String requiredSecret(String name) {
-        String value = System.getenv(name);
-        if (value == null || value.isEmpty())
-            throw new IllegalStateException("Missing required secret: " + name);
-        return value;
-    }
-
     private static Configuration config;
-    private static String apiKeySecret;
     private static String clientId;
 
 
@@ -303,7 +318,7 @@ public final class Main {
     //
     //   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
     //   TLS 1.2+ trusting ONLY the copied CA (loaded from memory), host name verified
-    //   username = copied mqtt.username, password = API-key secret
+    //   username = mqtt.username, password = mqtt.password (the API key)
     //
     // The CA PEM is parsed in memory into a KeyStore that holds nothing else, so
     // the JDK "cacerts" store is not used. Paho enables HTTPS-style host name
@@ -337,7 +352,7 @@ public final class Main {
         connectOptions.setConnectionTimeout(15);
         connectOptions.setAutomaticReconnect(false); // STEP 9 owns reconnects (backoff + jitter)
         connectOptions.setUserName(config.username());
-        connectOptions.setPassword(apiKeySecret.toCharArray());
+        connectOptions.setPassword(config.password().toCharArray());
         connectOptions.setSocketFactory(createTlsContext(config.caCertificatePem()).getSocketFactory());
         connectOptions.setHttpsHostnameVerificationEnabled(true);
 
@@ -633,7 +648,7 @@ public final class Main {
             System.err.println("MQTT CONNECT failed (" + error.getReasonCode() + "): " + reason.getMessage());
             int code = error.getReasonCode();
             if (code == MqttException.REASON_CODE_FAILED_AUTHENTICATION || code == MqttException.REASON_CODE_NOT_AUTHORIZED) {
-                System.err.println("Check the API-key secret, its scopes and its connection binding");
+                System.err.println("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection");
                 return SessionOutcome.STOP;
             }
             return SessionOutcome.RETRY;
@@ -663,7 +678,6 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         config = loadConfiguration();
-        apiKeySecret = requiredSecret("SCADALGERIA_API_KEY");
 
         // One cryptographically random ClientId per running process; reused on reconnect.
         byte[] random = new byte[8];

@@ -4,10 +4,9 @@
 // current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
 // packet v2):
 //
-//   1. Load the copied firmware configuration (schema v3) and the separately
-//      supplied API-key secret.
+//   1. Load the firmware configuration file (schema v4); it already contains the API key.
 //   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the copied CA.
-//   3. Authenticate with the CONNECT password (the API-key secret).
+//   3. Authenticate with the CONNECT password (the API key from the file).
 //   4. Subscribe to the exact commands topic at QoS 1.
 //   5. Publish the digital input on change and as a heartbeat, within the copied
 //      telemetry policy.
@@ -22,7 +21,8 @@
 //
 // This is a protocol + GPIO reference, not a complete deployment. The
 // surrounding application owns service management, watchdogs, network
-// provisioning, OTA, secret provisioning, and production diagnostics.
+// provisioning, OTA, secure storage of the configuration file, and production
+// diagnostics.
 
 package main
 
@@ -66,24 +66,24 @@ import (
 )
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration → Download JSON
-//   saves the non-secret "scadalgeria-firmware.json":
+//   saves "scadalgeria-firmware.json":
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
-// The API-key secret is never in that file. It is the MQTT CONNECT password
-// and comes from the SCADALGERIA_API_KEY environment variable.
+// The file contains the API key, so keep it private: never commit, log or share it.
 // ============================================================================
 
 const (
 	configSchema        = "scadalgeria.direct-firmware.provisioning"
-	configSchemaVersion = 3
+	configSchemaVersion = 4
 
 	inputTagAddress  = "di.input1"
 	outputTagAddress = "do.output1"
@@ -99,6 +99,7 @@ type copiedConfiguration struct {
 		Port             int    `json:"port"`
 		CACertificatePEM string `json:"caCertificatePem"`
 		Username         string `json:"username"`
+		Password         string `json:"password"`
 		Topics           struct {
 			Telemetry      string `json:"telemetry"`
 			Commands       string `json:"commands"`
@@ -124,6 +125,7 @@ type Configuration struct {
 	Port              int
 	CACertificatePEM  string
 	Username          string
+	Password          string // the API key; never print or log it
 	TelemetryTopic    string
 	CommandsTopic     string
 	ResultsTopic      string
@@ -134,10 +136,29 @@ type Configuration struct {
 
 func requireText(value, key string) (string, error) {
 	if value == "" {
-		return "", fmt.Errorf("copied configuration field '%s' is missing or empty", key)
+		return "", fmt.Errorf("copied configuration field '%s' is missing or empty; download the configuration again", key)
 	}
 	return value, nil
 }
+
+// SCADALGERIA API keys are 1 to 512 characters with no line breaks; the broker
+// receives the value verbatim as the MQTT CONNECT password.
+const passwordMaxCharacters = 512
+
+func requirePassword(value string) error {
+	if length := utf8.RuneCountInString(value); length == 0 || length > passwordMaxCharacters || strings.ContainsAny(value, "\r\n\x00") {
+		return errors.New("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again")
+	}
+	return nil
+}
+
+// String and GoString keep the API key out of fmt output (%v, %+v, %#v, %s).
+func (c Configuration) String() string {
+	return fmt.Sprintf("Configuration{Host:%s Port:%d Username:%s Password:*** TelemetryTopic:%s CommandsTopic:%s ResultsTopic:%s}",
+		c.Host, c.Port, c.Username, c.TelemetryTopic, c.CommandsTopic, c.ResultsTopic)
+}
+
+func (c Configuration) GoString() string { return c.String() }
 
 func requirePositive(value int, key string) error {
 	if value <= 0 {
@@ -172,10 +193,10 @@ func loadConfiguration() (Configuration, error) {
 
 	var document copiedConfiguration
 	if err := json.Unmarshal(raw, &document); err != nil {
-		return Configuration{}, fmt.Errorf("copied configuration is not valid JSON for schema v3: %w", err)
+		return Configuration{}, fmt.Errorf("copied configuration is not valid JSON for schema v4: %w", err)
 	}
 	if document.Schema != configSchema || document.SchemaVersion != configSchemaVersion {
-		return Configuration{}, errors.New("unsupported configuration; copy it again from SCADALGERIA (schema v3)")
+		return Configuration{}, errors.New("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)")
 	}
 
 	broker, topics, policy := &document.MQTT, &document.MQTT.Topics, &document.TelemetryPolicy
@@ -186,7 +207,7 @@ func loadConfiguration() (Configuration, error) {
 		return Configuration{}, errors.New("the copied port is not an MQTTS port")
 	}
 	if !strings.Contains(broker.CACertificatePEM, "-----BEGIN CERTIFICATE-----") {
-		return Configuration{}, errors.New("the copied CA certificate is missing")
+		return Configuration{}, errors.New("copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again")
 	}
 	for _, check := range []struct{ value, key string }{
 		{broker.Host, "host"}, {broker.Username, "username"},
@@ -195,6 +216,9 @@ func loadConfiguration() (Configuration, error) {
 		if _, err := requireText(check.value, check.key); err != nil {
 			return Configuration{}, err
 		}
+	}
+	if err := requirePassword(broker.Password); err != nil {
+		return Configuration{}, err
 	}
 	for _, check := range []struct {
 		value int
@@ -221,6 +245,7 @@ func loadConfiguration() (Configuration, error) {
 		Port:              broker.Port,
 		CACertificatePEM:  broker.CACertificatePEM,
 		Username:          broker.Username,
+		Password:          broker.Password,
 		TelemetryTopic:    topics.Telemetry,
 		CommandsTopic:     topics.Commands,
 		ResultsTopic:      topics.CommandResults,
@@ -228,14 +253,6 @@ func loadConfiguration() (Configuration, error) {
 		BurstCapacity:     float64(policy.BurstCapacity),
 		HeartbeatInterval: time.Duration(policy.HeartbeatTimeoutSeconds) * time.Second / 2,
 	}, nil
-}
-
-func requiredSecret(name string) (string, error) {
-	value := os.Getenv(name)
-	if value == "" {
-		return "", errors.New("missing required secret: " + name)
-	}
-	return value, nil
 }
 
 // One cryptographically random ClientId per running process; reused on reconnect.
@@ -385,7 +402,7 @@ func (cache *resultCache) remember(result commandResult) {
 //
 //   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
 //   TLS 1.2+ trusting only the copied CA (loaded from memory), hostname verified
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // There is no plaintext fallback and no "insecure" switch. Paho's own
 // auto-reconnect is off: STEP 9 owns reconnects so that CONNACK 4/5 and a
@@ -411,13 +428,13 @@ func newTLSConfig() (*tls.Config, error) {
 	}, nil
 }
 
-func newMQTTOptions(clientID, apiKeySecret string, tlsConfig *tls.Config, connectionLost chan<- struct{}) *mqtt.ClientOptions {
+func newMQTTOptions(clientID string, tlsConfig *tls.Config, connectionLost chan<- struct{}) *mqtt.ClientOptions {
 	options := mqtt.NewClientOptions()
 	options.AddBroker("ssl://" + net.JoinHostPort(configuration.Host, strconv.Itoa(configuration.Port)))
 	options.SetTLSConfig(tlsConfig)
 	options.SetClientID(clientID)
 	options.SetUsername(configuration.Username)
-	options.SetPassword(apiKeySecret)
+	options.SetPassword(configuration.Password)
 	options.SetProtocolVersion(4) // MQTT 3.1.1, no fallback
 	options.SetCleanSession(true)
 	options.SetKeepAlive(60 * time.Second)
@@ -1040,7 +1057,7 @@ func openSession(client mqtt.Client, clientID string) error {
 	if err := connectToken.Error(); err != nil {
 		switch connectToken.(*mqtt.ConnectToken).ReturnCode() {
 		case connackBadUsernameOrPassword, connackNotAuthorized:
-			return fmt.Errorf("%w: MQTT CONNECT rejected (%v); check the API-key secret, its scopes and its connection binding", errPermanent, err)
+			return fmt.Errorf("%w: MQTT CONNECT rejected (%v); check the API key in the configuration file (download it again if it was replaced), its scopes and its connection", errPermanent, err)
 		}
 		return err
 	}
@@ -1066,10 +1083,6 @@ func run() error {
 	if configuration, err = loadConfiguration(); err != nil {
 		return err
 	}
-	apiKeySecret, err := requiredSecret("SCADALGERIA_API_KEY")
-	if err != nil {
-		return err
-	}
 	clientID, err := createClientID()
 	if err != nil {
 		return err
@@ -1087,7 +1100,7 @@ func run() error {
 	defer stop()
 
 	connectionLost := make(chan struct{}, 1)
-	client := mqtt.NewClient(newMQTTOptions(clientID, apiKeySecret, tlsConfig, connectionLost))
+	client := mqtt.NewClient(newMQTTOptions(clientID, tlsConfig, connectionLost))
 	bucket := newTokenBucket()
 	delay := time.Second
 

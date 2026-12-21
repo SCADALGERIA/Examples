@@ -5,11 +5,11 @@
  * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
  * packet v2):
  *
- *     1. Load the copied firmware configuration (schema v3) and the separately
- *        supplied API-key secret.
+ *     1. Load the firmware configuration file (schema v4); it already contains
+ *        the API key.
  *     2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
  *        copied CA and the copied host name.
- *     3. Authenticate with the CONNECT password (the API-key secret).
+ *     3. Authenticate with the CONNECT password (the API key from the file).
  *     4. Subscribe to the exact commands topic at QoS 1.
  *     5. Publish the digital input on change and as a heartbeat, within the
  *        copied telemetry policy.
@@ -24,7 +24,8 @@
  *
  * This is a protocol + GPIO reference, not a complete deployment. The
  * surrounding application owns service management, watchdogs, network
- * provisioning, OTA, secret provisioning, and production diagnostics.
+ * provisioning, OTA, secure storage of the configuration file, and production
+ * diagnostics.
  */
 
 
@@ -68,25 +69,27 @@
 
 
 /* ========================================================================== */
-/* STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET            */
+/* STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)                      */
 /*                                                                            */
 /*   Connections → your connection → Copy firmware configuration →            */
-/*   Download JSON saves the non-secret "scadalgeria-firmware.json":          */
+/*   Download JSON saves "scadalgeria-firmware.json":                         */
 /*                                                                            */
-/*       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username        */
+/*       mqtt.host / mqtt.port / mqtt.caCertificatePem                        */
+/*       mqtt.username / mqtt.password (the API key)                          */
 /*       mqtt.topics.telemetry / commands / commandResults                    */
 /*       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /          */
 /*                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds  */
 /*       tags[] = { address, dataType, direction [, sourceAddress] }          */
 /*                                                                            */
+/* The file contains the API key, so keep it private: never commit, log or    */
+/* share it.                                                                  */
+/*                                                                            */
 /* The JSON is parsed and validated once; only the fields needed for the      */
-/* session are copied out and the parsed document is freed. The API-key       */
-/* secret is never in that file: it is the MQTT CONNECT password and comes    */
-/* from the SCADALGERIA_API_KEY environment variable.                         */
+/* session are copied out and the parsed document is freed.                   */
 /* ========================================================================== */
 
 #define CONFIG_SCHEMA         "scadalgeria.direct-firmware.provisioning"
-#define CONFIG_SCHEMA_VERSION 3
+#define CONFIG_SCHEMA_VERSION 4
 #define MAX_CONFIG_BYTES      (1024 * 1024)
 
 #define INPUT_TAG_ADDRESS  "di.input1"
@@ -98,6 +101,7 @@ typedef struct
     int port;
     char *ca_pem;                  /* written to the private CA file, then freed */
     char *username;
+    char *password;                /* the API key: never logged */
     char *telemetry_topic;
     char *commands_topic;
     char *results_topic;
@@ -107,7 +111,6 @@ typedef struct
 } scada_configuration_t;
 
 static scada_configuration_t configuration;
-static const char *api_key_secret;
 static char client_id[23];          /* "scada-" + 16 hex chars + NUL */
 
 static void fail_configuration(const char *message)
@@ -135,9 +138,24 @@ static char *require_text(const cJSON *object, const char *key)
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
     if (!cJSON_IsString(value) || value->valuestring == NULL || value->valuestring[0] == '\0') {
         char message[160];
-        snprintf(message, sizeof message, "Copied configuration field '%s' is missing or empty", key);
+        snprintf(message, sizeof message, "Configuration field '%s' is missing or empty; download the configuration again", key);
         fail_configuration(message);
     }
+    char *copy = strdup(value->valuestring);
+    if (copy == NULL) fail_configuration("Out of memory");
+    return copy;
+}
+
+/* SCADALGERIA API keys are 1 to 512 ASCII characters with no line breaks; the
+ * broker receives the value verbatim as the MQTT CONNECT password. */
+#define PASSWORD_MAX_CHARACTERS 512
+
+static char *require_password(const cJSON *broker)
+{
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(broker, "password");
+    size_t length = cJSON_IsString(value) && value->valuestring != NULL ? strlen(value->valuestring) : 0;
+    if (length == 0 || length > PASSWORD_MAX_CHARACTERS || strpbrk(value->valuestring, "\r\n") != NULL)
+        fail_configuration("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
     char *copy = strdup(value->valuestring);
     if (copy == NULL) fail_configuration("Out of memory");
     return copy;
@@ -199,7 +217,7 @@ static void load_configuration(void)
     const cJSON *schema_version = cJSON_GetObjectItemCaseSensitive(document, "schemaVersion");
     if (!text_equals(document, "schema", CONFIG_SCHEMA)
         || !cJSON_IsNumber(schema_version) || schema_version->valuedouble != CONFIG_SCHEMA_VERSION)
-        fail_configuration("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+        fail_configuration("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
 
     const cJSON *broker = optional_object(document, "mqtt");
     const cJSON *topics = optional_object(broker, "topics");
@@ -210,7 +228,7 @@ static void load_configuration(void)
     int port = require_positive_int(broker, "port");
     if (port > 65535 || port == 1883) fail_configuration("The copied port is not an MQTTS port");
     char *ca_pem = require_text(broker, "caCertificatePem");
-    if (strstr(ca_pem, "-----BEGIN CERTIFICATE-----") == NULL) fail_configuration("The copied CA certificate is missing");
+    if (strstr(ca_pem, "-----BEGIN CERTIFICATE-----") == NULL) fail_configuration("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
 
     require_tag(tags, INPUT_TAG_ADDRESS, "Input");
     require_tag(tags, OUTPUT_TAG_ADDRESS, "Output");
@@ -219,6 +237,7 @@ static void load_configuration(void)
     configuration.port = port;
     configuration.ca_pem = ca_pem;
     configuration.username = require_text(broker, "username");
+    configuration.password = require_password(broker);
     configuration.telemetry_topic = require_text(topics, "telemetry");
     configuration.commands_topic = require_text(topics, "commands");
     configuration.results_topic = require_text(topics, "commandResults");
@@ -228,15 +247,6 @@ static void load_configuration(void)
     configuration.heartbeat_interval_ms = (uint64_t)require_positive_int(policy, "heartbeatTimeoutSeconds") * 500u;
 
     cJSON_Delete(document);   /* nothing else from the document is kept */
-}
-
-static void load_secret(void)
-{
-    api_key_secret = getenv("SCADALGERIA_API_KEY");
-    if (api_key_secret == NULL || api_key_secret[0] == '\0') {
-        fprintf(stderr, "Missing required secret: SCADALGERIA_API_KEY\n");
-        exit(2);
-    }
 }
 
 /* One cryptographically random ClientId per running process; reused on reconnect. */
@@ -532,7 +542,7 @@ static command_result_t *reserve_cached_result(const char *id, size_t length)
 /*                                                                            */
 /*   MQTT 3.1.1, CleanSession=true, keep-alive 60 s                           */
 /*   TLS 1.2+ trusting only the copied CA, host name verified                 */
-/*   username = copied mqtt.username, password = API-key secret               */
+/*   username = mqtt.username, password = mqtt.password (the API key)         */
 /*                                                                            */
 /* Paho MQTT C reads the trust anchor only from a file path, so the copied    */
 /* PEM is written once at startup to a private (0600) temporary file that is  */
@@ -1071,13 +1081,13 @@ static session_outcome_t open_session(void)
     options.keepAliveInterval = KEEP_ALIVE_SECONDS;
     options.connectTimeout = CONNECT_TIMEOUT_SECONDS;
     options.username = configuration.username;
-    options.password = api_key_secret;      /* never logged */
+    options.password = configuration.password;   /* never logged */
     options.ssl = &tls;
 
     int rc = MQTTClient_connect(mqtt_client, &options);
     if (rc == 4 || rc == 5) {
         fprintf(stderr, "MQTT CONNECT rejected: return code %d\n", rc);
-        fprintf(stderr, "Check the API-key secret, its scopes and its connection binding\n");
+        fprintf(stderr, "Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection\n");
         return SESSION_STOP;
     }
     if (rc != MQTTCLIENT_SUCCESS) {
@@ -1143,7 +1153,6 @@ int main(void)
     signal(SIGTERM, request_stop);
 
     load_configuration();
-    load_secret();
     create_client_id();
     initialize_digital_io();
     initialize_result_cache();

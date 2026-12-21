@@ -5,11 +5,11 @@
  * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
  * packet v2):
  *
- *     1. Load the copied firmware configuration (schema v3) and the separately
- *        supplied API-key secret.
+ *     1. Load the firmware configuration file (schema v4); it already contains
+ *        the API key.
  *     2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
  *        copied CA and the copied host name.
- *     3. Authenticate with the CONNECT password (the API-key secret).
+ *     3. Authenticate with the CONNECT password (the API key from the file).
  *     4. Subscribe to the exact commands topic at QoS 1.
  *     5. Publish the digital input on change and as a heartbeat, within the
  *        copied telemetry policy.
@@ -24,7 +24,8 @@
  *
  * This is a protocol + GPIO reference, not a complete deployment. The
  * surrounding application owns service management, watchdogs, network
- * provisioning, OTA, secret provisioning, and production diagnostics.
+ * provisioning, OTA, secure storage of the configuration file, and production
+ * diagnostics.
  */
 
 
@@ -77,24 +78,27 @@ using namespace std::chrono_literals;
 
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration →
-//   Download JSON saves the non-secret "scadalgeria-firmware.json":
+//   Download JSON saves "scadalgeria-firmware.json":
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
+// The file contains the API key, so keep it private: never commit, log or
+// share it.
+//
 // The JSON is parsed and validated once; only the fields needed for the
-// session are kept. The API-key secret is never in that file: it is the MQTT
-// CONNECT password and comes from the SCADALGERIA_API_KEY environment variable.
+// session are kept.
 // ============================================================================
 
 constexpr std::string_view ConfigSchema = "scadalgeria.direct-firmware.provisioning";
-constexpr int ConfigSchemaVersion = 3;
+constexpr int ConfigSchemaVersion = 4;
 
 constexpr std::string_view InputTagAddress = "di.input1";
 constexpr std::string_view OutputTagAddress = "do.output1";
@@ -105,6 +109,7 @@ struct Configuration
     int port = 0;
     std::string caPem;
     std::string username;
+    std::string password;                            // the API key: never logged
     std::string telemetryTopic;
     std::string commandsTopic;
     std::string resultsTopic;
@@ -126,8 +131,24 @@ static std::string requireText(const Json &object, const char *key)
 {
     const auto found = object.find(key);
     if (found == object.end() || !found->is_string() || found->get_ref<const std::string &>().empty())
-        throw std::runtime_error(std::string("Copied configuration field '") + key + "' is missing or empty");
+        throw std::runtime_error(std::string("Configuration field '") + key
+                                 + "' is missing or empty; download the configuration again");
     return found->get<std::string>();
+}
+
+// SCADALGERIA API keys are 1 to 512 ASCII characters with no line breaks; the
+// broker receives the value verbatim as the MQTT CONNECT password.
+constexpr std::size_t PasswordMaxCharacters = 512;
+
+static std::string requirePassword(const Json &broker)
+{
+    const auto found = broker.find("password");
+    if (found == broker.end() || !found->is_string())
+        throw std::runtime_error("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
+    const auto &password = found->get_ref<const std::string &>();
+    if (password.empty() || password.size() > PasswordMaxCharacters || password.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos)
+        throw std::runtime_error("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
+    return password;
 }
 
 static int requirePositiveInt(const Json &object, const char *key)
@@ -167,7 +188,7 @@ static Configuration loadConfiguration()
     if (!document.is_object()) throw std::runtime_error("The copied configuration is not a JSON object");
 
     if (document.value("schema", "") != ConfigSchema || document.value("schemaVersion", 0) != ConfigSchemaVersion)
-        throw std::runtime_error("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+        throw std::runtime_error("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
 
     const Json &broker = requireObject(document, "mqtt");
     const Json &topics = requireObject(broker, "topics");
@@ -182,13 +203,14 @@ static Configuration loadConfiguration()
         throw std::runtime_error("The copied port is not an MQTTS port");
     configuration.caPem = requireText(broker, "caCertificatePem");
     if (configuration.caPem.find("-----BEGIN CERTIFICATE-----") == std::string::npos)
-        throw std::runtime_error("The copied CA certificate is missing");
+        throw std::runtime_error("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
 
     requireTag(*tags, InputTagAddress, "Input");
     requireTag(*tags, OutputTagAddress, "Output");
 
     configuration.host = requireText(broker, "host");
     configuration.username = requireText(broker, "username");
+    configuration.password = requirePassword(broker);
     configuration.telemetryTopic = requireText(topics, "telemetry");
     configuration.commandsTopic = requireText(topics, "commands");
     configuration.resultsTopic = requireText(topics, "commandResults");
@@ -197,14 +219,6 @@ static Configuration loadConfiguration()
     (void)requirePositiveInt(policy, "maxOrdinaryFramesPerBatch");   // >= 1: one frame per batch
     configuration.heartbeatInterval = std::chrono::milliseconds(requirePositiveInt(policy, "heartbeatTimeoutSeconds") * 500LL);
     return configuration;   // the parsed document is released here
-}
-
-static std::string requiredSecret(const char *name)
-{
-    const char *value = std::getenv(name);
-    if (value == nullptr || *value == '\0')
-        throw std::runtime_error(std::string("Missing required secret: ") + name);
-    return value;
 }
 
 // One cryptographically random ClientId per running process; reused on reconnect.
@@ -499,7 +513,7 @@ private:
 //
 //   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
 //   TLS 1.2+ trusting only the copied CA, host name verified
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // Paho MQTT C++ (through Paho C) reads the trust anchor only from a file
 // path, so the copied PEM is written once at startup to a private (0600)
@@ -559,7 +573,6 @@ private:
 
 static mqtt::connect_options buildConnectOptions(
     const Configuration &configuration,
-    const std::string &secret,
     const PrivateCaFile &caFile
 )
 {
@@ -577,7 +590,7 @@ static mqtt::connect_options buildConnectOptions(
         .keep_alive_interval(KeepAlive)
         .connect_timeout(ConnectTimeout)
         .user_name(configuration.username)
-        .password(secret)                                // never logged
+        .password(configuration.password)                // never logged
         .ssl(std::move(tls))
         .finalize();
 }
@@ -1098,7 +1111,7 @@ static SessionOutcome openSession(mqtt::client &client, const mqtt::connect_opti
         if (code == 4 || code == 5)
         {
             std::cerr << "MQTT CONNECT rejected: return code " << code << '\n'
-                      << "Check the API-key secret, its scopes and its connection binding\n";
+                      << "Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection\n";
             return SessionOutcome::Stop;
         }
         std::cerr << "Connect failed: " << error.what() << '\n';
@@ -1152,14 +1165,13 @@ int main()
     try
     {
         const Configuration configuration = loadConfiguration();
-        const std::string secret = requiredSecret("SCADALGERIA_API_KEY");
         const std::string clientId = createClientId();
 
         const char *gpioChip = std::getenv("SCADALGERIA_GPIO_CHIP");
         DigitalIo io(gpioChip != nullptr && *gpioChip != '\0' ? gpioChip : "/dev/gpiochip0");
 
         const PrivateCaFile caFile(configuration.caPem);
-        const auto options = buildConnectOptions(configuration, secret, caFile);
+        const auto options = buildConnectOptions(configuration, caFile);
         const std::string serverUri = "ssl://" + configuration.host + ":" + std::to_string(configuration.port);
         mqtt::client client(serverUri, clientId, mqtt::create_options(MQTTVERSION_3_1_1));
         client.set_timeout(PublishTimeout);

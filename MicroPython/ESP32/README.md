@@ -3,11 +3,9 @@
 🎯 **Target:** ESP32 (ESP32_GENERIC) · MicroPython 1.29.0
 📄 **Companion source:** [`main.py`](main.py)
 
-📘 **Start here:** [SCADALGERIA Quick Start](https://scadalgeria.com) · shared contract in the [repository README](../../README.md)
+Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#the-protocol-in-one-page).
 
-Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#what-scadalgeria-does-with-each-message).
-
-> ℹ️ This snippet speaks the current SCADALGERIA Direct Firmware protocol: MQTT 3.1.1 over TLS (MQTTS), the API-key secret as the CONNECT password, and MessagePack packet v2. Everything it needs is already frozen into the official MicroPython ESP32 firmware; nothing is installed with `mip`.
+> ℹ️ This snippet speaks the current SCADALGERIA Direct Firmware protocol: MQTT 3.1.1 over TLS (MQTTS), the API key from the configuration file as the CONNECT password, and MessagePack packet v2. Everything it needs is already frozen into the official MicroPython ESP32 firmware; nothing is installed with `mip`.
 
 ## 🚦 What the snippet demonstrates
 
@@ -24,10 +22,13 @@ GPIO18 output ◄── do.output1 ◄── command ◄────────
 
 | | Step |
 |---|---|
-| <img src="../../docs/icons/connections.svg" width="20" alt="Connections"> | **Project → Connections → Add connection**: create a Direct Firmware connection. |
-| <img src="../../docs/icons/tags.svg" width="20" alt="Tags"> | **Tags**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output) on that connection. |
-| <img src="../../docs/icons/api-keys.svg" width="20" alt="API Keys"> | **Access → API Keys → Create API key**: pick the connection and the scopes **Send telemetry**, **Read commands** and **Acknowledge commands**. Keep the secret safe. |
-| <img src="../../docs/icons/copy-firmware.svg" width="20" alt="Copy firmware configuration"> | **Connections → your connection → Copy firmware configuration → Download JSON**, and put `scadalgeria-firmware.json` where the snippet expects it. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/connections-dark.svg"><img src="../../docs/icons/connections-light.svg" width="20" height="20" alt="Connections"></picture> | **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Add connection**: create the connection for this device. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/tag-dark.svg"><img src="../../docs/icons/tag-light.svg" width="20" height="20" alt="Tag"></picture> | **Studio → Explorer →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **New tag**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output), both on this connection. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/api-keys-dark.svg"><img src="../../docs/icons/api-keys-light.svg" width="20" height="20" alt="API keys"></picture> | **Administration → Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Create API key**: choose the connection and tick **Send telemetry**, **Read commands** and **Acknowledge commands**. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/copy-firmware-dark.svg"><img src="../../docs/icons/copy-firmware-light.svg" width="20" height="20" alt="Copy firmware configuration"></picture> | **Studio → Connections →** select the connection **→ Copy firmware configuration →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/download-dark.svg"><img src="../../docs/icons/download-light.svg" width="20" height="20" alt=""></picture> **Download JSON**. The file `scadalgeria-firmware.json` already contains the API key. |
+
+> [!WARNING]
+> `scadalgeria-firmware.json` contains the device's API key: anyone who has the file can connect as this device. Keep it private. Never commit it, share it or copy it to a public place. If it leaks, delete the API key in SCADALGERIA, create a new one and download the configuration again.
 
 ### Flash, upload and run
 
@@ -46,17 +47,14 @@ esptool.py --port /dev/ttyUSB0 --baud 460800 write_flash 0x1000 ESP32_GENERIC-20
 #   wlan = network.WLAN(network.STA_IF); wlan.active(True); wlan.connect("<ssid>", "<password>")
 mpremote cp boot.py :
 
-# API-key secret -> NVS (never in a file, the JSON or git)
-read -rs SCADALGERIA_API_KEY
-mpremote exec "import esp32; n = esp32.NVS('scada_secret'); n.set_blob('api_key', b'$SCADALGERIA_API_KEY'); n.commit()"
-unset SCADALGERIA_API_KEY
-
 mpremote cp scadalgeria-firmware.json :      # -> /scadalgeria-firmware.json
 mpremote cp main.py :                        # runs at every boot
 mpremote reset                               # or: mpremote run main.py  (live log)
 ```
 
 On Windows use the COM port (`--port COM5`); the installed program may be called `esptool` instead of `esptool.py` (see the MicroPython download page). `mpremote` finds the board automatically; pass `connect COM5` / `connect /dev/ttyUSB0` first if several are attached.
+
+Uploading the file as shown is for bench tests; for production units see [Production remarks](#️-production-remarks).
 
 The firmware waits for Wi-Fi and for an NTP time sync before it opens the TLS connection: certificate validation, sequence numbers and command expiry all need UTC time.
 
@@ -78,7 +76,7 @@ Command rejected: Command expired
 
 | What you see | What to check |
 |---|---|
-| `CONNECT rejected` (return code 4 or 5) and the client stops | The API-key secret is complete and not revoked, the key is for this connection, and it has the three scopes. Restart after fixing it. |
+| `CONNECT rejected` (return code 4 or 5) and the client stops | The API key in the file was deleted, revoked or replaced, belongs to another connection, or lacks the three scopes. Fix it in SCADALGERIA, download the configuration again and restart. |
 | `Command subscription refused` | The API key needs the **Read commands** scope. |
 | TLS or certificate errors, connection attempts that keep failing | The device clock is synchronized, `scadalgeria-firmware.json` is the unmodified download for this connection, and outbound TCP 8883 to `mqtt.scadalgeria.com` is allowed. |
 | `Reconnecting in …` / `Retrying in …` | Normal after a network drop or while the server is busy: the client retries by itself, waiting up to 60 s. |
@@ -86,16 +84,16 @@ Command rejected: Command expired
 | `Command rejected: Command requires operator confirmation` | Confirm the command in SCADALGERIA. |
 | `Command rejected: Unsupported command address` | The command targets a tag other than `do.output1`. |
 | `Telemetry sent` but the tag does not change | `di.input1` exists on this connection as Boolean **Input**, and only one client runs per connection. |
-| The client stops at startup with a configuration error | The file is missing, in the wrong place or edited: download it again. |
+| The client stops at startup with a configuration error | The file is missing, in the wrong place, edited, or from an older version: download it again. |
 | Stuck at `Waiting for Wi-Fi (connect it in boot.py)...` or repeated `NTP sync failed` | `boot.py` connects Wi-Fi, and an NTP server is reachable. |
 
 ## 🧩 Source walkthrough
 
-1. **Imports** — `umqtt.simple`, `ssl`, `ntptime`, `esp32`, `machine`; all frozen into the firmware.
-2. **Copied configuration + secret** — validate the v3 JSON once, keep only host/port/CA/username/topics/policy as bytes; the secret comes from NVS.
+1. **Imports** — `umqtt.simple`, `ssl`, `ntptime`, `machine`; all frozen into the firmware.
+2. **Configuration file** — validate the v4 JSON once; the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host/port/CA/username/password/topics/policy are kept, as bytes.
 3. **Local digital I/O** — read GPIO4, write GPIO18.
 4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)` with no flash writes (ESP32's 2000 epoch converted to Unix ms); 64-slot ring + dict index for O(1) dedupe.
-5. **TLS + MQTT session** — `ssl.SSLContext` with `CERT_REQUIRED`, CA PEM loaded from memory, hostname verified, MQTT 3.1.1, CleanSession, password = secret; waits for Wi-Fi + NTP.
+5. **TLS + MQTT session** — `ssl.SSLContext` with `CERT_REQUIRED`, CA PEM loaded from memory, hostname verified, MQTT 3.1.1, CleanSession, password = `mqtt.password`; waits for Wi-Fi + NTP.
 6. **Packet codec** — in-file MessagePack: the telemetry packet is a fixed bytearray patched in place; results go into one preallocated buffer; the decoder accepts every MessagePack type and skips the Timestamp extension.
 7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, integer token bucket from the copied policy, pending flag instead of a queue.
 8. **Commands** — callback parks the payload in a 4-slot inbox; main loop: decode → dedupe → validate → actuate → cache → result.
@@ -128,7 +126,6 @@ MQTTClient.subscribe(topic, qos=1)                    # raises MQTTException(0x8
 MQTTClient.publish(topic, msg, retain=False, qos=1)   # blocks until PUBACK
 MQTTClient.check_msg(); MQTTClient.ping(); MQTTClient.set_callback(cb)
 ntptime.settime(); time.time_ns(); time.gmtime(0)     # epoch year 2000 on ESP32
-esp32.NVS("scada_secret").get_blob("api_key", buf) -> int
 struct.pack_into(">Q", buf, offset, value)
 ```
 
@@ -144,7 +141,7 @@ ESP32: GPIO **4** input with the internal pull-up, switch to GND, active-low (a 
 
 ## 🛡️ Production remarks
 
-- Provision the secret into NVS at the factory or through your own secure provisioning; never in git, logs, the JSON or `main.py`. Consider ESP32 flash encryption so NVS is not readable from a dumped flash.
+- **Store the file securely on production units.** The configuration file holds the API key in plain text, so anyone with physical access to an unprotected board can read it. Enable ESP32 flash encryption (and secure boot) and keep the file on an encrypted partition: NVS with NVS encryption, or an encrypted file system. On MicroPython this needs a firmware build with flash encryption enabled; the stock firmware stores files unencrypted. Never keep it in source control or on an unencrypted file system. Give each device its own API key.
 - NTP is mandatory: TLS validation, sequence numbers and command expiry depend on UTC time. `ntptime` uses `pool.ntp.org` by default; set `ntptime.host` for a private server.
 - `umqtt.simple` blocks while it waits for a PUBACK, and its sockets have no read timeout after the connect. Run a `machine.WDT` in production so a stalled link resets the board.
 - `umqtt.simple` only reports a SUBACK refusal (0x80); it does not expose the granted QoS.

@@ -10,13 +10,13 @@
  * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
  * packet v2) on an ESP32:
  *
- *   1. Load the copied firmware configuration (schema v3) from LittleFS and
- *      the separately provisioned API-key secret from Preferences.
+ *   1. Load the firmware configuration file (schema v4) from LittleFS; it
+ *      already contains the API key.
  *   2. Wait for SNTP: TLS validation, sequence numbers and command expiry all
  *      need a UTC clock.
  *   3. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
  *      copied CA and the broker hostname.
- *   4. Authenticate with the CONNECT password (the API-key secret).
+ *   4. Authenticate with the CONNECT password (the API key from the file).
  *   5. Subscribe to the exact commands topic at QoS 1.
  *   6. Publish the digital input on change and as a heartbeat, within the
  *      copied telemetry policy.
@@ -30,8 +30,8 @@
  *   GPIO18 -> digital output          <- SCADALGERIA tag "do.output1"
  *
  * This is a protocol + GPIO reference. The surrounding product firmware still
- * owns Wi-Fi provisioning, OTA, watchdogs, secure credential provisioning,
- * and production device-health behavior.
+ * owns Wi-Fi provisioning, OTA, watchdogs, secure storage of the configuration
+ * file, and production device-health behavior.
  */
 
 
@@ -39,7 +39,7 @@
 // STEP 1 OF 9 — IMPORTS AND TARGET NOTES
 //
 //   Arduino-ESP32 core : WiFi, WiFiClientSecure (mbedTLS), LittleFS,
-//                        Preferences, SNTP (configTime), esp_timer, RNG
+//                        SNTP (configTime), esp_timer, RNG
 //   ArduinoMqttClient  : MQTT 3.1.1 client (username/password, QoS 1)
 //   ArduinoJson        : reads the copied configuration once at startup
 //
@@ -51,7 +51,6 @@
 #include <ArduinoJson.h>
 #include <ArduinoMqttClient.h>
 #include <LittleFS.h>
-#include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 
@@ -79,28 +78,29 @@
 
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration → Download JSON
-//   saves the non-secret "scadalgeria-firmware.json". Upload it to LittleFS
-//   as /scadalgeria-firmware.json:
+//   saves "scadalgeria-firmware.json". Upload it to LittleFS as
+//   /scadalgeria-firmware.json:
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
+// The file contains the API key, so keep it private: never commit, log or
+// share it.
+//
 // The file contains the broker CA as PEM (~2 KB): the JSON document is parsed
 // once at startup (heap, then freed) and the CA is kept in a static buffer.
-//
-// The API-key secret is never in that file. It is the MQTT CONNECT password
-// and is read from Preferences namespace "scada_secret", string key "api_key".
 // ============================================================================
 
 constexpr const char *ConfigFilePath = "/scadalgeria-firmware.json";
 constexpr const char *ConfigSchema = "scadalgeria.direct-firmware.provisioning";
-constexpr int ConfigSchemaVersion = 3;
+constexpr int ConfigSchemaVersion = 4;
 
 constexpr std::string_view InputTagAddress = "di.input1";
 constexpr std::string_view OutputTagAddress = "do.output1";
@@ -112,7 +112,7 @@ char mqttUsername[384]{};
 char telemetryTopic[256]{};
 char commandsTopic[256]{};
 char resultsTopic[256]{};
-char apiKeySecret[512]{};
+char mqttPassword[513]{};        // the API key (at most 512 chars): never logged
 char clientId[23]{};             // "scada-" + 16 hex + NUL
 
 std::uint32_t batchesPerSecond = 0;
@@ -124,7 +124,7 @@ static void CopyRequiredText(JsonObjectConst parent, const char *key, char (&des
 {
     const char *value = parent[key] | static_cast<const char *>(nullptr);
     if (value == nullptr || *value == '\0') {
-        Serial.printf("Copied configuration field '%s' is missing or empty\n", key);
+        Serial.printf("Configuration field '%s' is missing or empty; download the configuration again\n", key);
         StopForever("invalid configuration");
     }
     if (std::strlen(value) >= Capacity) {
@@ -132,6 +132,22 @@ static void CopyRequiredText(JsonObjectConst parent, const char *key, char (&des
         StopForever("invalid configuration");
     }
     std::memcpy(destination, value, std::strlen(value) + 1);
+}
+
+// SCADALGERIA API keys are 1 to 512 ASCII characters with no line breaks; the
+// broker receives the value verbatim as the MQTT CONNECT password.
+constexpr std::size_t PasswordMaxCharacters = 512;
+
+static void CopyPassword(JsonObjectConst broker)
+{
+    const char *value = broker["password"] | static_cast<const char *>(nullptr);
+    const std::size_t length = value != nullptr ? std::strlen(value) : 0;
+    if (length == 0 || length > PasswordMaxCharacters || std::strpbrk(value, "\r\n") != nullptr) {
+        Serial.println("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
+        StopForever("invalid configuration");
+    }
+    static_assert(sizeof(mqttPassword) == PasswordMaxCharacters + 1, "mqttPassword holds 512 characters + NUL");
+    std::memcpy(mqttPassword, value, length + 1);
 }
 
 static std::uint32_t RequirePositiveInt(JsonObjectConst parent, const char *key)
@@ -183,7 +199,7 @@ static void LoadConfiguration()
 
     JsonObjectConst root = document.as<JsonObjectConst>();
     if (std::strcmp(root["schema"] | "", ConfigSchema) != 0 || (root["schemaVersion"] | 0) != ConfigSchemaVersion) {
-        StopForever("unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+        StopForever("unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
     }
 
     JsonObjectConst broker = root["mqtt"];
@@ -200,7 +216,7 @@ static void LoadConfiguration()
     }
     CopyRequiredText(broker, "caCertificatePem", caCertificatePem);
     if (std::strstr(caCertificatePem, "-----BEGIN CERTIFICATE-----") == nullptr) {
-        StopForever("the copied CA certificate is missing");
+        StopForever("copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
     }
 
     RequireTag(tags, InputTagAddress, "Input");
@@ -209,6 +225,7 @@ static void LoadConfiguration()
     mqttPort = static_cast<std::uint16_t>(port);
     CopyRequiredText(broker, "host", mqttHost);
     CopyRequiredText(broker, "username", mqttUsername);
+    CopyPassword(broker);
     CopyRequiredText(topics, "telemetry", telemetryTopic);
     CopyRequiredText(topics, "commands", commandsTopic);
     CopyRequiredText(topics, "commandResults", resultsTopic);
@@ -217,17 +234,6 @@ static void LoadConfiguration()
     burstCapacity = RequirePositiveInt(policy, "burstCapacity");
     (void)RequirePositiveInt(policy, "maxOrdinaryFramesPerBatch");  // one frame per batch here
     heartbeatIntervalMs = static_cast<std::uint64_t>(RequirePositiveInt(policy, "heartbeatTimeoutSeconds")) * 500U;
-}
-
-static void LoadApiKeySecret()
-{
-    Preferences secrets;
-    const bool opened = secrets.begin("scada_secret", true);
-    const std::size_t length = opened ? secrets.getString("api_key", apiKeySecret, sizeof(apiKeySecret)) : 0;
-    secrets.end();
-    if (length == 0 || apiKeySecret[0] == '\0') {
-        StopForever("missing required secret: Preferences scada_secret/api_key");
-    }
 }
 
 // One random ClientId per boot; reused for every reconnect of this boot.
@@ -426,7 +432,7 @@ static CommandResultCache resultCache;
 //   CleanSession=true, keep-alive 60 s
 //   TLS trusting only the copied CA (setCACert, from memory); WiFiClientSecure
 //   then requires a valid chain and checks the certificate against mqttHost
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // Arduino-ESP32 3.x uses mbedTLS 3.x, which has no TLS 1.0/1.1: the floor is
 // TLS 1.2. There is no plaintext fallback and no setInsecure().
@@ -442,7 +448,7 @@ static void ConfigureTlsAndMqtt()
     networkClient.setCACert(caCertificatePem);
 
     mqtt.setId(clientId);
-    mqtt.setUsernamePassword(mqttUsername, apiKeySecret);
+    mqtt.setUsernamePassword(mqttUsername, mqttPassword);
     mqtt.setCleanSession(true);
     mqtt.setKeepAliveInterval(60UL * 1000UL);
     mqtt.setConnectionTimeout(10UL * 1000UL);
@@ -1082,7 +1088,7 @@ static bool ConnectAndSubscribe()
         const int code = mqtt.connectError();
         Serial.printf("MQTT connect failed, code=%d\n", code);
         if (code == MQTT_BAD_USER_NAME_OR_PASSWORD || code == MQTT_NOT_AUTHORIZED) {
-            StopForever("CONNECT rejected; check the API-key secret, its scopes and its connection binding");
+            StopForever("CONNECT rejected; check the API key in the configuration file (download it again if it was replaced), its scopes and its connection");
         }
         char tlsError[96];
         if (networkClient.lastError(tlsError, sizeof(tlsError)) != 0) {
@@ -1129,7 +1135,6 @@ void setup()
 
     InitializeDigitalIo();
     LoadConfiguration();
-    LoadApiKeySecret();
     CreateClientId();
     WaitForWiFiAndUtcTime();
 

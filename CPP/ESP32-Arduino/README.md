@@ -3,11 +3,9 @@
 🎯 **Target:** ESP32 · Arduino-ESP32 3.3.12 · C++17
 📄 **Companion source:** [`main.cpp`](main.cpp)
 
-📘 **Start here:** [SCADALGERIA Quick Start](https://scadalgeria.com) · shared contract in the [repository README](../../README.md)
+Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#the-protocol-in-one-page).
 
-Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#what-scadalgeria-does-with-each-message).
-
-> ℹ️ This is a single-file protocol + GPIO reference. Wi-Fi provisioning, OTA, watchdogs and production secret provisioning belong to the surrounding sketch/firmware.
+> ℹ️ This is a single-file protocol + GPIO reference. Wi-Fi provisioning, OTA, watchdogs and secure storage of the configuration file belong to the surrounding sketch/firmware.
 
 ## 🚦 What the snippet demonstrates
 
@@ -26,10 +24,13 @@ Transport: MQTT **3.1.1** over **TLS 1.2+** (MQTTS) with `WiFiClientSecure`, tru
 
 | | Step |
 |---|---|
-| <img src="../../docs/icons/connections.svg" width="20" alt="Connections"> | **Project → Connections → Add connection**: create a Direct Firmware connection. |
-| <img src="../../docs/icons/tags.svg" width="20" alt="Tags"> | **Tags**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output) on that connection. |
-| <img src="../../docs/icons/api-keys.svg" width="20" alt="API Keys"> | **Access → API Keys → Create API key**: pick the connection and the scopes **Send telemetry**, **Read commands** and **Acknowledge commands**. Keep the secret safe. |
-| <img src="../../docs/icons/copy-firmware.svg" width="20" alt="Copy firmware configuration"> | **Connections → your connection → Copy firmware configuration → Download JSON**, and put `scadalgeria-firmware.json` where the snippet expects it. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/connections-dark.svg"><img src="../../docs/icons/connections-light.svg" width="20" height="20" alt="Connections"></picture> | **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Add connection**: create the connection for this device. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/tag-dark.svg"><img src="../../docs/icons/tag-light.svg" width="20" height="20" alt="Tag"></picture> | **Studio → Explorer →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **New tag**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output), both on this connection. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/api-keys-dark.svg"><img src="../../docs/icons/api-keys-light.svg" width="20" height="20" alt="API keys"></picture> | **Administration → Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Create API key**: choose the connection and tick **Send telemetry**, **Read commands** and **Acknowledge commands**. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/copy-firmware-dark.svg"><img src="../../docs/icons/copy-firmware-light.svg" width="20" height="20" alt="Copy firmware configuration"></picture> | **Studio → Connections →** select the connection **→ Copy firmware configuration →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/download-dark.svg"><img src="../../docs/icons/download-light.svg" width="20" height="20" alt=""></picture> **Download JSON**. The file `scadalgeria-firmware.json` already contains the API key. |
+
+> [!WARNING]
+> `scadalgeria-firmware.json` contains the device's API key: anyone who has the file can connect as this device. Keep it private. Never commit it, share it or copy it to a public place. If it leaks, delete the API key in SCADALGERIA, create a new one and download the configuration again.
 
 ### Build and flash
 
@@ -51,34 +52,22 @@ ScadalgeriaDevice/
     └── scadalgeria-firmware.json
 ```
 
-4. Upload `data/` to the **LittleFS** partition (Arduino IDE 2: the community LittleFS upload plugin; PlatformIO: `pio run -t uploadfs` with `board_build.filesystem = littlefs`). Use a partition scheme that has a file-system partition (the default ESP32 scheme does). The file is then readable at **`/scadalgeria-firmware.json`**.
-5. Provision the API-key secret into Preferences (namespace `scada_secret`, string key `api_key`) with a one-off sketch, then delete that sketch. The secret is the MQTT CONNECT password; never put it in the JSON, this source or git:
-
-```cpp
-#include <Preferences.h>
-void setup() {
-    Preferences secrets;
-    secrets.begin("scada_secret", false);
-    secrets.putString("api_key", "<full API-key secret>");
-    secrets.end();
-}
-void loop() {}
-```
-
-6. Bring Wi-Fi up before the client starts. For a bench test add `WiFi.begin("<ssid>", "<password>");` as the first line of `setup()` (the snippet waits for `WL_CONNECTED`, then for SNTP).
-7. Upload `main.cpp`, open the serial monitor at 115200 baud and look for `Session ready: telemetry and commands enabled`.
+4. Upload `data/` to the **LittleFS** partition (Arduino IDE 2: the community LittleFS upload plugin; PlatformIO: `pio run -t uploadfs` with `board_build.filesystem = littlefs`). Use a partition scheme that has a file-system partition (the default ESP32 scheme does). The file is then readable at **`/scadalgeria-firmware.json`**. Plain LittleFS is for bench tests; for production units see [Production remarks](#️-production-remarks).
+5. Bring Wi-Fi up before the client starts. For a bench test add `WiFi.begin("<ssid>", "<password>");` as the first line of `setup()` (the snippet waits for `WL_CONNECTED`, then for SNTP).
+6. Upload `main.cpp`, open the serial monitor at 115200 baud and look for `Session ready: telemetry and commands enabled`.
 
 The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (~2 KB): ArduinoJson parses the document once at startup on the heap (freed right after), and the CA is copied into a 4 KB static buffer that `WiFiClientSecure` keeps pointing to:
 
 ```json
 {
   "schema": "scadalgeria.direct-firmware.provisioning",
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "mqtt": {
     "host": "mqtt.scadalgeria.com",
     "port": 8883,
     "caCertificatePem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
     "username": "<copied>",
+    "password": "<API key>",
     "topics": {
       "telemetry": "<copied>",
       "commands": "<copied>",
@@ -116,7 +105,7 @@ Command rejected: Command expired
 
 | What you see | What to check |
 |---|---|
-| `CONNECT rejected` (return code 4 or 5) and the client stops | The API-key secret is complete and not revoked, the key is for this connection, and it has the three scopes. Restart after fixing it. |
+| `CONNECT rejected` (return code 4 or 5) and the client stops | The API key in the file was deleted, revoked or replaced, belongs to another connection, or lacks the three scopes. Fix it in SCADALGERIA, download the configuration again and restart. |
 | `Command subscription refused` | The API key needs the **Read commands** scope. |
 | TLS or certificate errors, connection attempts that keep failing | The device clock is synchronized, `scadalgeria-firmware.json` is the unmodified download for this connection, and outbound TCP 8883 to `mqtt.scadalgeria.com` is allowed. |
 | `Reconnecting in …` / `Retrying in …` | Normal after a network drop or while the server is busy: the client retries by itself, waiting up to 60 s. |
@@ -124,16 +113,16 @@ Command rejected: Command expired
 | `Command rejected: Command requires operator confirmation` | Confirm the command in SCADALGERIA. |
 | `Command rejected: Unsupported command address` | The command targets a tag other than `do.output1`. |
 | `Telemetry sent` but the tag does not change | `di.input1` exists on this connection as Boolean **Input**, and only one client runs per connection. |
-| The client stops at startup with a configuration error | The file is missing, in the wrong place or edited: download it again. |
-| Stuck at `Waiting for Wi-Fi...` or `Waiting for SNTP time synchronization...` | Wi-Fi is connected (see step 6) and an NTP server is reachable. |
+| The client stops at startup with a configuration error | The file is missing, in the wrong place, edited, or from an older version: download it again. |
+| Stuck at `Waiting for Wi-Fi...` or `Waiting for SNTP time synchronization...` | Wi-Fi is connected (see step 5) and an NTP server is reachable. |
 
 ## 🧩 Source walkthrough
 
-1. **Imports** — Arduino-ESP32 core (WiFi, WiFiClientSecure, LittleFS, Preferences), ArduinoMqttClient, ArduinoJson; no MessagePack library.
-2. **Copied configuration + secret** — parse and validate the v3 JSON once (schema, port ≠ 1883, CA present, the two tags); keep only host, port, CA, username, three topics and the policy numbers in static buffers; read the secret from Preferences; create `scada-<16 hex>` as ClientId.
+1. **Imports** — Arduino-ESP32 core (WiFi, WiFiClientSecure, LittleFS), ArduinoMqttClient, ArduinoJson; no MessagePack library.
+2. **Configuration file** — validate the v4 JSON once (schema, port ≠ 1883, CA present, the two tags); the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host, port, CA, username, API key, three topics and the policy numbers are kept, in static buffers; create `scada-<16 hex>` as ClientId.
 3. **Local digital I/O** — GPIO4 `INPUT_PULLUP` (active-low), GPIO18 output, LOW at boot.
 4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)`, no flash writes; 64-entry command-result cache: fixed ring + 128-slot open-addressing index, O(1) lookup/insert/evict, no heap.
-5. **TLS + MQTT session** — `setCACert` (CA from memory; WiFiClientSecure then requires a valid chain and checks the host name), username + password = secret, MQTT 3.1.1, clean session, keep-alive 60 s.
+5. **TLS + MQTT session** — `setCACert` (CA from memory; WiFiClientSecure then requires a valid chain and checks the host name), username + password (`mqtt.password`, the API key), MQTT 3.1.1, clean session, keep-alive 60 s.
 6. **Packet codec** — a small MessagePack writer/reader for the fixed shapes: static buffers, no allocation, ValNum always float64, the command Timestamp extension (fixext4/fixext8/ext8-12) and any scalar Value are accepted and skipped. Packets are published with a known size, so ArduinoMqttClient streams them without its own payload buffer.
 7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, integer token bucket from the copied policy, a single "pending" flag instead of a queue.
 8. **Commands** — the MQTT callback only copies the payload into a fixed 4 × 1 KB inbox (it can fire while `endMessage()` waits for a PUBACK); `loop()` then runs decode → dedupe by Id (cached result re-sent with a new sequence, no actuation) → validate (10 fields, schema 2, address, expiry, confirmation, 0/1 value) → actuate → cache → result.
@@ -146,7 +135,7 @@ Command rejected: Command expired
 | Arduino-ESP32 core | **3.3.12** | [release](https://github.com/espressif/arduino-esp32/releases/tag/3.3.12) · [docs](https://docs.espressif.com/projects/arduino-esp32/en/latest/) |
 | ArduinoMqttClient | **0.1.8** | [release](https://github.com/arduino-libraries/ArduinoMqttClient/releases/tag/0.1.8) · [source](https://github.com/arduino-libraries/ArduinoMqttClient) |
 | ArduinoJson | **7.4.3** | [release](https://github.com/bblanchon/ArduinoJson/releases/tag/v7.4.3) · [docs](https://arduinojson.org/) |
-| WiFiClientSecure (mbedTLS), LittleFS, Preferences, SNTP | bundled with Arduino-ESP32 3.3.12 | [Arduino-ESP32 docs](https://docs.espressif.com/projects/arduino-esp32/en/latest/) |
+| WiFiClientSecure (mbedTLS), LittleFS, SNTP | bundled with Arduino-ESP32 3.3.12 | [Arduino-ESP32 docs](https://docs.espressif.com/projects/arduino-esp32/en/latest/) |
 
 No MessagePack library is needed: the small writer/reader in STEP 6 encodes the fixed packet shapes into static buffers and decodes commands in place. TLS is handled by `WiFiClientSecure`.
 
@@ -157,7 +146,6 @@ ArduinoMqttClient 0.1.8 was checked for what this protocol needs: `setUsernamePa
 ```cpp
 LittleFS.begin(false); LittleFS.open("/scadalgeria-firmware.json", "r") -> File
 deserializeJson(JsonDocument&, File&) -> DeserializationError;  JsonObjectConst / JsonArrayConst
-Preferences::begin("scada_secret", true); Preferences::getString("api_key", char *buf, size_t maxLen) -> size_t
 configTime(0, 0, "pool.ntp.org"); time(nullptr)
 
 WiFiClientSecure::setCACert(const char *pem)            // pointer is kept: static buffer
@@ -181,7 +169,7 @@ ESP32: GPIO **4** input using the internal pull-up, switch to GND, active-low; G
 ## 🛡️ Production remarks
 
 - Configuration errors stop the client and park `setup()` (no reboot loop); GPIO18 stays LOW. Malformed command packets are logged and dropped.
-- Keep the secret in encrypted NVS (Preferences is NVS); never log it or put it in the JSON, topics or source control.
+- **Store the file securely on production units.** The configuration file holds the API key in plain text, so anyone with physical access to an unprotected board can read it. Enable ESP32 flash encryption (and secure boot) and keep the file on an encrypted partition: NVS with NVS encryption, or an encrypted file system. Never keep it in source control (add `data/scadalgeria-firmware.json` to `.gitignore`) or on plain LittleFS/SPIFFS. Give each device its own API key.
 - Keep SNTP running: TLS validation, sequence numbers (`max(lastSeq + 1, unixMs)`) and command expiry depend on UTC. The client does not connect before the first sync.
 - The command-result cache is in RAM (64 × ~240 B). That is safe for this idempotent set-state output; a non-idempotent actuator needs a durable command journal.
 - The inbox holds 4 commands of up to 1 KB. A command that does not fit is read (so it is acknowledged) and dropped with a log line; size the inbox for your command rate.

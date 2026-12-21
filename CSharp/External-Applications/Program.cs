@@ -4,11 +4,10 @@
 // the current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
 // packet v2):
 //
-//   1. Load the copied firmware configuration (schema v3) and the separately
-//      supplied API-key secret.
+//   1. Load the firmware configuration file (schema v4); it already contains the API key.
 //   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
 //      copied CA (loaded from memory) and the broker host name.
-//   3. Authenticate with the CONNECT password (the API-key secret).
+//   3. Authenticate with the CONNECT password (the API key from the file).
 //   4. Subscribe to the exact commands topic at QoS 1.
 //   5. Publish the digital input on change and as a heartbeat, within the
 //      copied telemetry policy.
@@ -23,7 +22,8 @@
 //
 // This is a protocol + GPIO reference, not a complete deployment. The
 // surrounding application owns service management, watchdogs, network
-// provisioning, OTA, secret provisioning, and production diagnostics.
+// provisioning, OTA, secure storage of the configuration file, and production
+// diagnostics.
 
 
 // ============================================================================
@@ -52,23 +52,23 @@ using MQTTnet.Protocol;
 
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration → Download JSON
-//   saves the non-secret "scadalgeria-firmware.json":
+//   saves "scadalgeria-firmware.json":
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
-// The API-key secret is never in that file. It is the MQTT CONNECT password
-// and comes from the SCADALGERIA_API_KEY environment variable.
+// The file contains the API key, so keep it private: never commit, log or share it.
 // ============================================================================
 
 const string ConfigSchema = "scadalgeria.direct-firmware.provisioning";
-const int ConfigSchemaVersion = 3;
+const int ConfigSchemaVersion = 4;
 
 const string InputTagAddress = "di.input1";
 const string OutputTagAddress = "do.output1";
@@ -79,7 +79,7 @@ static string RequireText(JsonElement parent, string key)
         !parent.TryGetProperty(key, out var value) ||
         value.ValueKind != JsonValueKind.String ||
         string.IsNullOrEmpty(value.GetString()))
-        throw new InvalidOperationException($"Copied configuration field '{key}' is missing or empty");
+        throw new InvalidOperationException($"Copied configuration field '{key}' is missing or empty; download the configuration again");
     return value.GetString()!;
 }
 
@@ -117,6 +117,18 @@ static void RequireTag(JsonElement tags, string address, string direction)
         throw new InvalidOperationException($"Configuration must contain exactly one Boolean/{direction} tag '{address}'");
 }
 
+// SCADALGERIA API keys are 1 to 512 characters with no line breaks; the broker
+// receives the value verbatim as the MQTT CONNECT password.
+static string RequirePassword(JsonElement broker)
+{
+    const int passwordMaxCharacters = 512;
+    if (Child(broker, "password") is not { ValueKind: JsonValueKind.String } value ||
+        value.GetString() is not { Length: > 0 and <= passwordMaxCharacters } password ||
+        password.AsSpan().IndexOfAny('\r', '\n', '\0') >= 0)
+        throw new InvalidOperationException("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
+    return password;
+}
+
 static ScadalgeriaConfiguration LoadConfiguration(string path)
 {
     using var document = JsonDocument.Parse(File.ReadAllText(path));
@@ -125,7 +137,7 @@ static ScadalgeriaConfiguration LoadConfiguration(string path)
     if (!HasText(root, "schema", ConfigSchema) ||
         Child(root, "schemaVersion") is not { ValueKind: JsonValueKind.Number } version ||
         !version.TryGetInt32(out var schemaVersion) || schemaVersion != ConfigSchemaVersion)
-        throw new InvalidOperationException("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+        throw new InvalidOperationException("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
 
     var broker = Child(root, "mqtt");
     var topics = Child(broker, "topics");
@@ -139,7 +151,7 @@ static ScadalgeriaConfiguration LoadConfiguration(string path)
         throw new InvalidOperationException("The copied port is not an MQTTS port");
     var caPem = RequireText(broker, "caCertificatePem");
     if (!caPem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal))
-        throw new InvalidOperationException("The copied CA certificate is missing");
+        throw new InvalidOperationException("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
 
     RequireTag(tags, InputTagAddress, "Input");
     RequireTag(tags, OutputTagAddress, "Output");
@@ -150,6 +162,7 @@ static ScadalgeriaConfiguration LoadConfiguration(string path)
         Port: port,
         CaCertificatePem: caPem,
         Username: RequireText(broker, "username"),
+        Password: RequirePassword(broker),
         TelemetryTopic: RequireText(topics, "telemetry"),
         CommandsTopic: RequireText(topics, "commands"),
         ResultsTopic: RequireText(topics, "commandResults"),
@@ -158,20 +171,11 @@ static ScadalgeriaConfiguration LoadConfiguration(string path)
         HeartbeatSeconds: RequirePositiveInt(policy, "heartbeatTimeoutSeconds"));
 }
 
-static string RequiredSecret(string name)
-{
-    var value = Environment.GetEnvironmentVariable(name);
-    if (string.IsNullOrEmpty(value))
-        throw new InvalidOperationException($"Missing required secret: {name}");
-    return value;
-}
-
 var configurationPath = Environment.GetEnvironmentVariable("SCADALGERIA_CONFIG_FILE") is { Length: > 0 } customPath
     ? customPath
     : "scadalgeria-firmware.json";
 
 var config = LoadConfiguration(configurationPath);
-var apiKeySecret = RequiredSecret("SCADALGERIA_API_KEY");
 
 // One cryptographically random ClientId per running process; reused on reconnect.
 var clientId = "scada-" + RandomNumberGenerator.GetHexString(16, lowercase: true);
@@ -258,7 +262,7 @@ void RememberResult(CommandResult result)
 //
 //   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
 //   TLS 1.2+ trusting ONLY the copied CA (loaded from memory), host name verified
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // SslStream checks the certificate host name against TargetHost and reports a
 // mismatch in SslPolicyErrors. The chain is then rebuilt against the copied CA
@@ -298,7 +302,7 @@ var mqttOptions = new MqttClientOptionsBuilder()
         .WithCertificateValidationHandler(ValidateBrokerCertificate))
     .WithProtocolVersion(MqttProtocolVersion.V311)
     .WithClientId(clientId)
-    .WithCredentials(config.Username, apiKeySecret)
+    .WithCredentials(config.Username, config.Password)
     .WithCleanSession(true)
     .WithKeepAlivePeriod(TimeSpan.FromSeconds(60))
     .WithTimeout(TimeSpan.FromSeconds(15))
@@ -624,7 +628,7 @@ async Task<bool?> ConnectSessionAsync(CancellationToken cancellationToken)
             if (connack.ResultCode is MqttClientConnectResultCode.BadUserNameOrPassword
                                    or MqttClientConnectResultCode.NotAuthorized)
             {
-                Console.Error.WriteLine("Check the API-key secret, its scopes and its connection binding");
+                Console.Error.WriteLine("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection");
                 return false;
             }
             return true;
@@ -725,12 +729,19 @@ sealed record ScadalgeriaConfiguration(
     int Port,
     string CaCertificatePem,
     string Username,
+    string Password,
     string TelemetryTopic,
     string CommandsTopic,
     string ResultsTopic,
     int BatchesPerSecond,
     int BurstCapacity,
-    int HeartbeatSeconds);
+    int HeartbeatSeconds)
+{
+    // Records print every property by default; keep the API key out of logs and debuggers.
+    public override string ToString() =>
+        $"ScadalgeriaConfiguration {{ Host = {Host}, Port = {Port}, Username = {Username}, Password = ***, " +
+        $"TelemetryTopic = {TelemetryTopic}, CommandsTopic = {CommandsTopic}, ResultsTopic = {ResultsTopic} }}";
+}
 
 sealed record CommandResult(string CommandId, bool Success, string? ErrorMessage, string? Data);
 

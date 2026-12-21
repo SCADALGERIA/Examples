@@ -3,11 +3,9 @@
 🎯 **Target:** ESP32 · ESP-IDF 6.1 · C
 📄 **Companion source:** [`main.c`](main.c)
 
-📘 **Start here:** [SCADALGERIA Quick Start](https://scadalgeria.com) · shared contract in the [repository README](../../README.md)
+Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#the-protocol-in-one-page).
 
-Protocol rules and what SCADALGERIA does with each message: [Examples README](../../README.md#what-scadalgeria-does-with-each-message).
-
-> ℹ️ This is a single-file protocol + GPIO reference, not a complete ESP-IDF project. Wi-Fi/Ethernet bring-up, OTA, watchdogs and production secret provisioning belong to the surrounding firmware.
+> ℹ️ This is a single-file protocol + GPIO reference, not a complete ESP-IDF project. Wi-Fi/Ethernet bring-up, OTA, watchdogs and secure storage of the configuration file belong to the surrounding firmware.
 
 ## 🚦 What the snippet demonstrates
 
@@ -26,10 +24,13 @@ Transport: MQTT **3.1.1** over **TLS 1.2+** (MQTTS), trusting only the CA copied
 
 | | Step |
 |---|---|
-| <img src="../../docs/icons/connections.svg" width="20" alt="Connections"> | **Project → Connections → Add connection**: create a Direct Firmware connection. |
-| <img src="../../docs/icons/tags.svg" width="20" alt="Tags"> | **Tags**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output) on that connection. |
-| <img src="../../docs/icons/api-keys.svg" width="20" alt="API Keys"> | **Access → API Keys → Create API key**: pick the connection and the scopes **Send telemetry**, **Read commands** and **Acknowledge commands**. Keep the secret safe. |
-| <img src="../../docs/icons/copy-firmware.svg" width="20" alt="Copy firmware configuration"> | **Connections → your connection → Copy firmware configuration → Download JSON**, and put `scadalgeria-firmware.json` where the snippet expects it. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/connections-dark.svg"><img src="../../docs/icons/connections-light.svg" width="20" height="20" alt="Connections"></picture> | **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Add connection**: create the connection for this device. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/tag-dark.svg"><img src="../../docs/icons/tag-light.svg" width="20" height="20" alt="Tag"></picture> | **Studio → Explorer →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **New tag**: create `di.input1` (Boolean, Input) and `do.output1` (Boolean, Output), both on this connection. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/api-keys-dark.svg"><img src="../../docs/icons/api-keys-light.svg" width="20" height="20" alt="API keys"></picture> | **Administration → Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/add-dark.svg"><img src="../../docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Create API key**: choose the connection and tick **Send telemetry**, **Read commands** and **Acknowledge commands**. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/copy-firmware-dark.svg"><img src="../../docs/icons/copy-firmware-light.svg" width="20" height="20" alt="Copy firmware configuration"></picture> | **Studio → Connections →** select the connection **→ Copy firmware configuration →** <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/icons/download-dark.svg"><img src="../../docs/icons/download-light.svg" width="20" height="20" alt=""></picture> **Download JSON**. The file `scadalgeria-firmware.json` already contains the API key. |
+
+> [!WARNING]
+> `scadalgeria-firmware.json` contains the device's API key: anyone who has the file can connect as this device. Keep it private. Never commit it, share it or copy it to a public place. If it leaks, delete the API key in SCADALGERIA, create a new one and download the configuration again.
 
 ### Build and flash
 
@@ -60,38 +61,23 @@ spiffs,   data, spiffs,  ,        0x40000
 spiffs_create_partition_image(spiffs ../data FLASH_IN_PROJECT)
 ```
 
-   The file is then readable at **`/spiffs/scadalgeria-firmware.json`**.
+   The file is then readable at **`/spiffs/scadalgeria-firmware.json`**. Plain SPIFFS is for bench tests; for production units see [Production remarks](#️-production-remarks).
 
-4. Provision the API-key secret into NVS (namespace `scada_secret`, string key `api_key`). The secret is the MQTT CONNECT password; never put it in the JSON, the source or git:
-
-```bash
-cat > nvs_secret.csv <<'EOF'
-key,type,encoding,value
-scada_secret,namespace,,
-api_key,data,string,<full API-key secret>
-EOF
-python $IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py generate nvs_secret.csv nvs_secret.bin 0x6000
-idf.py -p PORT flash
-python $IDF_PATH/components/partition_table/parttool.py --port PORT write_partition --partition-name=nvs --input nvs_secret.bin
-rm nvs_secret.csv nvs_secret.bin
-```
-
-   Writing the generated image replaces the whole NVS partition (stored Wi-Fi credentials included). Production devices should use encrypted NVS and their own provisioning flow.
-
-5. Start Wi-Fi before the client runs. For a bench test, the ESP-IDF example helper is enough: add `set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)` to the top-level `CMakeLists.txt`, set the SSID in menuconfig, and call `esp_netif_init()`, `esp_event_loop_create_default()` and `example_connect()` at the start of `app_main()`.
-6. `idf.py -p PORT flash monitor` and look for `Session ready: telemetry and commands enabled`.
+4. Start Wi-Fi before the client runs. For a bench test, the ESP-IDF example helper is enough: add `set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)` to the top-level `CMakeLists.txt`, set the SSID in menuconfig, and call `esp_netif_init()`, `esp_event_loop_create_default()` and `example_connect()` at the start of `app_main()`.
+5. `idf.py -p PORT flash monitor` and look for `Session ready: telemetry and commands enabled`.
 
 The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (~2 KB), so the snippet reads files up to 32 KB and keeps the CA in a 4 KB static buffer:
 
 ```json
 {
   "schema": "scadalgeria.direct-firmware.provisioning",
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "mqtt": {
     "host": "mqtt.scadalgeria.com",
     "port": 8883,
     "caCertificatePem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
     "username": "<copied>",
+    "password": "<API key>",
     "topics": {
       "telemetry": "<copied>",
       "commands": "<copied>",
@@ -131,7 +117,7 @@ ESP-IDF adds its usual log prefix to each line.
 
 | What you see | What to check |
 |---|---|
-| `CONNECT rejected` (return code 4 or 5) and the client stops | The API-key secret is complete and not revoked, the key is for this connection, and it has the three scopes. Restart after fixing it. |
+| `CONNECT rejected` (return code 4 or 5) and the client stops | The API key in the file was deleted, revoked or replaced, belongs to another connection, or lacks the three scopes. Fix it in SCADALGERIA, download the configuration again and restart. |
 | `Command subscription refused` | The API key needs the **Read commands** scope. |
 | TLS or certificate errors, connection attempts that keep failing | The device clock is synchronized, `scadalgeria-firmware.json` is the unmodified download for this connection, and outbound TCP 8883 to `mqtt.scadalgeria.com` is allowed. |
 | `Reconnecting in …` / `Retrying in …` | Normal after a network drop or while the server is busy: the client retries by itself, waiting up to 60 s. |
@@ -139,16 +125,16 @@ ESP-IDF adds its usual log prefix to each line.
 | `Command rejected: Command requires operator confirmation` | Confirm the command in SCADALGERIA. |
 | `Command rejected: Unsupported command address` | The command targets a tag other than `do.output1`. |
 | `Telemetry sent` but the tag does not change | `di.input1` exists on this connection as Boolean **Input**, and only one client runs per connection. |
-| The client stops at startup with a configuration error | The file is missing, in the wrong place or edited: download it again. |
+| The client stops at startup with a configuration error | The file is missing, in the wrong place, edited, or from an older version: download it again. |
 | Stuck at `Waiting for SNTP time synchronization...` | Wi-Fi is connected and an NTP server is reachable. |
 
 ## 🧩 Source walkthrough
 
 1. **Imports** — ESP-IDF components plus the registry ESP-MQTT and cJSON components; no MessagePack library.
-2. **Copied configuration + secret** — parse and validate the v3 JSON once (schema, port ≠ 1883, CA present, the two tags); keep only host/port (as an `mqtts://` URI), CA, username, three topics and the policy numbers in static buffers; read the secret from NVS; create `scada-<16 hex>` as ClientId.
+2. **Configuration file** — validate the v4 JSON once (schema, port ≠ 1883, CA present, the two tags); the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host/port (as an `mqtts://` URI), CA, username, API key, three topics and the policy numbers are kept, in static buffers; create `scada-<16 hex>` as ClientId.
 3. **Local digital I/O** — GPIO4 input with pull-up (active-low), GPIO18 output, OFF at boot.
 4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)` under a spinlock, no flash writes; 64-entry command-result cache: fixed ring + 128-slot open-addressing index, O(1) lookup/insert/evict, no heap.
-5. **TLS + MQTT session** — `broker.address.uri`, `broker.verification.certificate` (CA from memory, hostname checked), username + password = secret, MQTT 3.1.1, clean session, keep-alive 60 s, auto-reconnect disabled so STEP 9 controls backoff.
+5. **TLS + MQTT session** — `broker.address.uri`, `broker.verification.certificate` (CA from memory, hostname checked), username + password (`mqtt.password`, the API key), MQTT 3.1.1, clean session, keep-alive 60 s, auto-reconnect disabled so STEP 9 controls backoff.
 6. **Packet codec** — a small MessagePack writer/reader for the fixed shapes: static buffers, no allocation, ValNum always float64, the command Timestamp extension (fixext4/fixext8/ext8-12) and any scalar Value are accepted and skipped.
 7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, integer token bucket from the copied policy, a single "pending" flag instead of a queue.
 8. **Commands** — decode → dedupe by Id (cached result re-sent with a new sequence, no actuation) → validate (10 fields, schema 2, address, expiry, confirmation, 0/1 value) → actuate → cache → result.
@@ -172,7 +158,6 @@ ESP-MQTT and cJSON come from the ESP-IDF component registry (ESP-IDF 6.x no long
 ```c
 cJSON_ParseWithLength(text, length) -> cJSON*;  cJSON_GetObjectItemCaseSensitive(object, name)
 esp_vfs_spiffs_register(&(esp_vfs_spiffs_conf_t){ .base_path = "/spiffs", ... })
-nvs_open("scada_secret", NVS_READONLY, &handle);  nvs_get_str(handle, "api_key", buffer, &length)
 esp_netif_sntp_init(&ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org"));  esp_netif_sntp_sync_wait(ticks)
 
 esp_mqtt_client_config_t {
@@ -202,7 +187,7 @@ ESP32: GPIO **4** input using the internal pull-up, switch to GND, active-low; G
 ## 🛡️ Production remarks
 
 - Configuration errors stop the client and park the task (no reboot loop); GPIO18 stays OFF. Malformed command packets are logged and dropped.
-- Keep the secret in encrypted NVS (flash encryption + NVS encryption); never log it or put it in the JSON, topics or source control.
+- **Store the file securely on production units.** The configuration file holds the API key in plain text, so anyone with physical access to an unprotected board can read it. Enable ESP32 flash encryption (and secure boot) and keep the file on an encrypted partition: NVS with NVS encryption, or an encrypted file system. Plain SPIFFS cannot be encrypted, so use it for bench tests only. Never keep it in source control (add `data/scadalgeria-firmware.json` to `.gitignore`). Give each device its own API key.
 - Keep SNTP running: TLS validation, sequence numbers (`max(lastSeq + 1, unixMs)`) and command expiry depend on UTC. The client does not connect before the first sync.
 - The command-result cache is in RAM (64 × ~240 B). That is safe for this idempotent set-state output; a non-idempotent actuator needs a durable command journal.
 - Command packets larger than the 4 KB reassembly buffer are dropped; telemetry and result buffers are 96 B and 320 B.

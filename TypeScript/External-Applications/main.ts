@@ -5,11 +5,10 @@
  * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
  * packet v2):
  *
- *   1. Load the copied firmware configuration (schema v3) and the separately
- *      supplied API-key secret.
+ *   1. Load the firmware configuration file (schema v4); it already contains the API key.
  *   2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
  *      copied CA.
- *   3. Authenticate with the CONNECT password (the API-key secret).
+ *   3. Authenticate with the CONNECT password (the API key from the file).
  *   4. Subscribe to the exact commands topic at QoS 1.
  *   5. Publish the digital input on change and as a heartbeat, within the
  *      copied telemetry policy.
@@ -24,7 +23,8 @@
  *
  * This is a protocol + GPIO reference, not a complete deployment. The
  * surrounding application owns service management, watchdogs, network
- * provisioning, OTA, secret provisioning, and production diagnostics.
+ * provisioning, OTA, secure storage of the configuration file, and production
+ * diagnostics.
  */
 
 
@@ -66,24 +66,24 @@ const RIO = UntypedRIO as RioConstructor;
 
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration → Download JSON
-//   saves the non-secret "scadalgeria-firmware.json":
+//   saves "scadalgeria-firmware.json":
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
-// The API-key secret is never in that file. It is the MQTT CONNECT password
-// and comes from the SCADALGERIA_API_KEY environment variable.
+// The file contains the API key, so keep it private: never commit, log or share it.
 // ============================================================================
 
 const CONFIG_FILE = process.env.SCADALGERIA_CONFIG_FILE || "scadalgeria-firmware.json";
 const CONFIG_SCHEMA = "scadalgeria.direct-firmware.provisioning";
-const CONFIG_SCHEMA_VERSION = 3;
+const CONFIG_SCHEMA_VERSION = 4;
 
 const INPUT_TAG_ADDRESS = "di.input1";
 const OUTPUT_TAG_ADDRESS = "do.output1";
@@ -95,6 +95,7 @@ interface FirmwareConfiguration {
   port: number;
   caPem: string;
   username: string;
+  readonly password: string; // the API key; non-enumerable, so console.log never shows it
   telemetryTopic: string;
   commandsTopic: string;
   resultsTopic: string;
@@ -111,7 +112,19 @@ function objectOrEmpty(value: unknown): JsonObject {
 function requireText(object: JsonObject, key: string): string {
   const value = object[key];
   if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`Copied configuration field '${key}' is missing or empty`);
+    throw new Error(`Copied configuration field '${key}' is missing or empty; download the configuration again`);
+  }
+  return value;
+}
+
+// SCADALGERIA API keys are 1 to 512 characters with no line breaks; the broker
+// receives the value verbatim as the MQTT CONNECT password.
+const PASSWORD_MAX_CHARACTERS = 512;
+
+function requirePassword(object: JsonObject): string {
+  const value = object.password;
+  if (typeof value !== "string" || value.length === 0 || value.length > PASSWORD_MAX_CHARACTERS || /[\r\n\0]/.test(value)) {
+    throw new Error("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
   }
   return value;
 }
@@ -135,7 +148,7 @@ function requireTag(tags: readonly unknown[], address: string, direction: "Input
 function loadConfiguration(): FirmwareConfiguration {
   const document = objectOrEmpty(JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as unknown);
   if (document.schema !== CONFIG_SCHEMA || document.schemaVersion !== CONFIG_SCHEMA_VERSION) {
-    throw new Error("Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+    throw new Error("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
   }
 
   const broker = objectOrEmpty(document.mqtt);
@@ -152,13 +165,13 @@ function loadConfiguration(): FirmwareConfiguration {
   }
   const caPem = requireText(broker, "caCertificatePem");
   if (!caPem.includes("-----BEGIN CERTIFICATE-----")) {
-    throw new Error("The copied CA certificate is missing");
+    throw new Error("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
   }
 
   requireTag(tags, INPUT_TAG_ADDRESS, "Input");
   requireTag(tags, OUTPUT_TAG_ADDRESS, "Output");
 
-  return {
+  const configuration = {
     host: requireText(broker, "host"),
     port,
     caPem,
@@ -171,16 +184,12 @@ function loadConfiguration(): FirmwareConfiguration {
     maxFramesPerBatch: requirePositiveInteger(policy, "maxOrdinaryFramesPerBatch"),
     heartbeatSeconds: requirePositiveInteger(policy, "heartbeatTimeoutSeconds"),
   };
-}
-
-function requiredSecret(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`Missing required secret: ${name}`);
-  return value;
+  // The API key is non-enumerable: console.log(CONFIG) and JSON.stringify(CONFIG) never show it.
+  Object.defineProperty(configuration, "password", { value: requirePassword(broker), enumerable: false });
+  return Object.freeze(configuration) as FirmwareConfiguration;
 }
 
 const CONFIG = loadConfiguration();
-const API_KEY_SECRET = requiredSecret("SCADALGERIA_API_KEY");
 
 // One cryptographically random ClientId per running process; reused on reconnect.
 const CLIENT_ID = "scada-" + randomBytes(8).toString("hex");
@@ -269,7 +278,7 @@ function rememberResult(commandId: string, result: CommandResult): void {
 //
 //   MQTT 3.1.1 (protocolVersion 4), CleanSession=true, keep-alive 60 s
 //   TLS 1.2+ trusting only the copied CA (passed from memory), hostname verified
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // There is no plaintext fallback and no "insecure" switch. MQTT.js's own
 // reconnect timer is fixed-period, so it is disabled (reconnectPeriod: 0) and
@@ -286,7 +295,7 @@ const MQTT_OPTIONS: IClientOptions & Pick<ConnectionOptions, "minVersion"> = {
   keepalive: 60,
   clientId: CLIENT_ID,
   username: CONFIG.username,
-  password: API_KEY_SECRET,
+  password: CONFIG.password,
 
   ca: CONFIG.caPem,
   rejectUnauthorized: true,
@@ -552,7 +561,7 @@ mqttClient.on("error", (error: Error & { code?: unknown }) => {
   // MQTT.js reports a refused CONNACK as an error whose code is the 3.1.1 return code.
   if (typeof error.code === "number" && PERMANENT_CONNACK.has(error.code)) {
     console.error(`MQTT CONNECT rejected: ${error.message}`);
-    stopDevice("Check the API-key secret, its scopes and its connection binding");
+    stopDevice("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection");
     return;
   }
   console.error(`MQTT error: ${error.message}`);

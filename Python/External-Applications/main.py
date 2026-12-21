@@ -4,10 +4,9 @@ SCADALGERIA Direct Firmware example — Raspberry Pi 5 / Python
 This single file demonstrates the complete device-side lifecycle of the current
 SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack packet v2):
 
-    1. Load the copied firmware configuration (schema v3) and the separately
-       supplied API-key secret.
+    1. Load the firmware configuration file (schema v4); it already contains the API key.
     2. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the copied CA.
-    3. Authenticate with the CONNECT password (the API-key secret).
+    3. Authenticate with the CONNECT password (the API key from the file).
     4. Subscribe to the exact commands topic at QoS 1.
     5. Publish the digital input on change and as a heartbeat, within the copied
        telemetry policy.
@@ -22,7 +21,7 @@ Hardware used by the snippet:
 
 This is a protocol + GPIO reference, not a complete deployment. The
 surrounding application owns service management, watchdogs, network
-provisioning, OTA, secret provisioning, and production diagnostics.
+provisioning, OTA, secure storage of the configuration file, and production diagnostics.
 """
 
 
@@ -53,24 +52,24 @@ from gpiod.line import Bias, Direction, Value
 
 
 # ============================================================================
-# STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+# STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 #
 #   Connections → your connection → Copy firmware configuration → Download JSON
-#   saves the non-secret "scadalgeria-firmware.json":
+#   saves "scadalgeria-firmware.json":
 #
-#       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+#       mqtt.host / mqtt.port / mqtt.caCertificatePem
+#       mqtt.username / mqtt.password (the API key)
 #       mqtt.topics.telemetry / commands / commandResults
 #       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 #                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 #       tags[] = { address, dataType, direction [, sourceAddress] }
 #
-# The API-key secret is never in that file. It is the MQTT CONNECT password
-# and comes from the SCADALGERIA_API_KEY environment variable.
+# The file contains the API key, so keep it private: never commit, log or share it.
 # ============================================================================
 
 CONFIG_FILE = Path(os.getenv("SCADALGERIA_CONFIG_FILE", "scadalgeria-firmware.json"))
 CONFIG_SCHEMA = "scadalgeria.direct-firmware.provisioning"
-CONFIG_SCHEMA_VERSION = 3
+CONFIG_SCHEMA_VERSION = 4
 
 INPUT_TAG_ADDRESS = "di.input1"
 OUTPUT_TAG_ADDRESS = "do.output1"
@@ -79,8 +78,38 @@ OUTPUT_TAG_ADDRESS = "do.output1"
 def require_text(mapping: dict, key: str) -> str:
     value = mapping.get(key)
     if not isinstance(value, str) or not value:
-        raise RuntimeError(f"Copied configuration field '{key}' is missing or empty")
+        raise RuntimeError(f"Copied configuration field '{key}' is missing or empty; download the configuration again")
     return value
+
+
+# SCADALGERIA API keys are 1 to 512 characters with no line breaks; the broker
+# receives the value verbatim as the MQTT CONNECT password.
+PASSWORD_MAX_CHARACTERS = 512
+
+
+class Secret:
+    """Holds the API key. repr()/str() never show it, so printing CONFIG is safe."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret(***)"
+
+    __str__ = __repr__
+
+
+def require_password(mapping: dict) -> Secret:
+    value = mapping.get("password")
+    if (not isinstance(value, str) or not 1 <= len(value) <= PASSWORD_MAX_CHARACTERS
+            or any(character in value for character in "\r\n\0")):
+        raise RuntimeError("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again")
+    return Secret(value)
 
 
 def require_positive_int(mapping: dict, key: str) -> int:
@@ -99,7 +128,7 @@ def require_tag(tags: list, address: str, direction: str) -> None:
 def load_configuration() -> dict:
     document = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     if document.get("schema") != CONFIG_SCHEMA or document.get("schemaVersion") != CONFIG_SCHEMA_VERSION:
-        raise RuntimeError("Unsupported configuration; copy it again from SCADALGERIA (schema v3)")
+        raise RuntimeError("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)")
 
     broker = document.get("mqtt") or {}
     topics = broker.get("topics") or {}
@@ -113,7 +142,7 @@ def load_configuration() -> dict:
         raise RuntimeError("The copied port is not an MQTTS port")
     ca_pem = require_text(broker, "caCertificatePem")
     if "-----BEGIN CERTIFICATE-----" not in ca_pem:
-        raise RuntimeError("The copied CA certificate is missing")
+        raise RuntimeError("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again")
 
     require_tag(tags, INPUT_TAG_ADDRESS, "Input")
     require_tag(tags, OUTPUT_TAG_ADDRESS, "Output")
@@ -123,6 +152,7 @@ def load_configuration() -> dict:
         "port": port,
         "ca_pem": ca_pem,
         "username": require_text(broker, "username"),
+        "password": require_password(broker),  # the API key; repr() shows Secret(***)
         "telemetry_topic": require_text(topics, "telemetry"),
         "commands_topic": require_text(topics, "commands"),
         "results_topic": require_text(topics, "commandResults"),
@@ -132,15 +162,7 @@ def load_configuration() -> dict:
     }
 
 
-def required_secret(name: str) -> str:
-    value = os.getenv(name)
-    if not value:
-        raise RuntimeError(f"Missing required secret: {name}")
-    return value
-
-
 CONFIG = load_configuration()
-API_KEY_SECRET = required_secret("SCADALGERIA_API_KEY")
 
 # One cryptographically random ClientId per running process; reused on reconnect.
 CLIENT_ID = "scada-" + secrets.token_hex(8)
@@ -227,7 +249,7 @@ def remember_result(command_id: str, result: list) -> None:
 #
 #   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
 #   TLS 1.2+ trusting only the copied CA (loaded from memory), hostname verified
-#   username = copied mqtt.username, password = API-key secret
+#   username = mqtt.username, password = mqtt.password (the API key)
 #
 # There is no plaintext fallback and no "insecure" switch.
 # ============================================================================
@@ -242,7 +264,7 @@ mqtt_client = mqtt.Client(
     clean_session=True,
 )
 mqtt_client.tls_set_context(tls_context)
-mqtt_client.username_pw_set(CONFIG["username"], password=API_KEY_SECRET)
+mqtt_client.username_pw_set(CONFIG["username"], password=CONFIG["password"].reveal())
 mqtt_client.reconnect_delay_set(min_delay=1, max_delay=60)
 
 session_ready = threading.Event()
@@ -410,7 +432,7 @@ def on_connect(client, _userdata, _flags, reason_code, _properties) -> None:
     if reason_code.is_failure:
         print(f"MQTT CONNECT rejected: {reason_code}")
         if int(reason_code.value) in PERMANENT_CONNACK:
-            print("Check the API-key secret, its scopes and its connection binding")
+            print("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection")
             stop_requested.set()
             client.disconnect()
         return

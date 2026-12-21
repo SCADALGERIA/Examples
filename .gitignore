@@ -1,0 +1,6 @@
+# Firmware configuration files contain the device API key: never commit them.
+scadalgeria-firmware*.json
+
+# Build and interpreter output
+__pycache__/
+*.pyc

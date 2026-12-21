@@ -4,12 +4,11 @@ SCADALGERIA Direct Firmware example — ESP32 / MicroPython
 This single file demonstrates the complete device-side lifecycle of the current
 SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack packet v2):
 
-    1. Load the copied firmware configuration (schema v3) from the board
-       filesystem and the API-key secret from NVS.
+    1. Load the firmware configuration file (schema v4); it already contains the API key.
     2. Wait for Wi-Fi and an NTP-synchronized UTC clock.
     3. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
        copied CA and the broker hostname.
-    4. Authenticate with the CONNECT password (the API-key secret).
+    4. Authenticate with the CONNECT password (the API key from the file).
     5. Subscribe to the exact commands topic at QoS 1.
     6. Publish the digital input on change and as a heartbeat, within the
        copied telemetry policy.
@@ -23,8 +22,8 @@ Hardware used by the snippet:
     GPIO18 -> digital output          <- SCADALGERIA tag "do.output1"
 
 This is a protocol + GPIO reference, not a complete firmware. The
-surrounding firmware owns Wi-Fi provisioning (boot.py), watchdog, OTA, secret
-provisioning and production diagnostics.
+surrounding firmware owns Wi-Fi provisioning (boot.py), watchdog, OTA, secure
+storage of the configuration file and production diagnostics.
 """
 
 
@@ -37,7 +36,7 @@ provisioning and production diagnostics.
 #   umqtt.simple -> MQTT 3.1.1 client (micropython-lib, frozen)
 #   ssl          -> TLS through mbedTLS (micropython-lib wrapper, frozen)
 #   ntptime      -> SNTP clock synchronization (micropython-lib, frozen)
-#   esp32.NVS    -> secret storage, machine.Pin -> GPIO
+#   machine.Pin  -> GPIO
 #
 # MessagePack is encoded/decoded by a small in-file codec (STEP 6) that only
 # knows the fixed SCADALGERIA shapes: no third-party package, preallocated
@@ -51,7 +50,6 @@ import struct
 import time
 from binascii import hexlify
 
-import esp32
 import network
 import ntptime
 import ssl
@@ -60,20 +58,20 @@ from umqtt.simple import MQTTClient, MQTTException
 
 
 # ============================================================================
-# STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+# STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 #
 #   Connections → your connection → Copy firmware configuration → Download JSON
-#   saves the non-secret "scadalgeria-firmware.json". Upload it unchanged to
-#   the board filesystem root (mpremote cp scadalgeria-firmware.json :).
+#   saves "scadalgeria-firmware.json". Upload it unchanged to the board
+#   filesystem root (mpremote cp scadalgeria-firmware.json :).
 #
-#       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+#       mqtt.host / mqtt.port / mqtt.caCertificatePem
+#       mqtt.username / mqtt.password (the API key)
 #       mqtt.topics.telemetry / commands / commandResults
 #       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 #                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 #       tags[] = { address, dataType, direction [, sourceAddress] }
 #
-# The API-key secret is never in that file. It is the MQTT CONNECT password
-# and is read from ESP32 NVS namespace "scada_secret", blob key "api_key".
+# The file contains the API key, so keep it private: never commit, log or share it.
 #
 # The JSON holds the CA certificate PEM (~2 KB). It is parsed once at boot,
 # only the needed fields are kept, and the document is released afterwards.
@@ -81,10 +79,7 @@ from umqtt.simple import MQTTClient, MQTTException
 
 CONFIG_FILE = "/scadalgeria-firmware.json"
 CONFIG_SCHEMA = "scadalgeria.direct-firmware.provisioning"
-CONFIG_SCHEMA_VERSION = 3
-
-SECRET_NVS_NAMESPACE = "scada_secret"
-SECRET_NVS_KEY = "api_key"
+CONFIG_SCHEMA_VERSION = 4
 
 INPUT_TAG_ADDRESS = "di.input1"
 OUTPUT_TAG_ADDRESS = "do.output1"
@@ -93,7 +88,19 @@ OUTPUT_TAG_ADDRESS = "do.output1"
 def require_text(mapping, key):
     value = mapping.get(key)
     if not isinstance(value, str) or not value:
-        raise RuntimeError("Copied configuration field '%s' is missing or empty" % key)
+        raise RuntimeError("Copied configuration field '%s' is missing or empty; download the configuration again" % key)
+    return value
+
+
+# SCADALGERIA API keys are 1 to 512 characters with no line breaks.
+PASSWORD_MAX_CHARACTERS = 512
+
+
+def require_password(mapping):
+    value = mapping.get("password")
+    if (not isinstance(value, str) or not 1 <= len(value) <= PASSWORD_MAX_CHARACTERS
+            or "\r" in value or "\n" in value or "\0" in value):
+        raise RuntimeError("Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again")
     return value
 
 
@@ -120,7 +127,7 @@ def load_configuration():
     with open(CONFIG_FILE, "r") as config_file:
         document = json.load(config_file)
     if document.get("schema") != CONFIG_SCHEMA or document.get("schemaVersion") != CONFIG_SCHEMA_VERSION:
-        raise RuntimeError("Unsupported configuration; copy it again from SCADALGERIA (schema v3)")
+        raise RuntimeError("Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)")
 
     broker = document.get("mqtt") or {}
     topics = broker.get("topics") or {}
@@ -134,7 +141,7 @@ def load_configuration():
         raise RuntimeError("The copied port is not an MQTTS port")
     ca_pem = require_text(broker, "caCertificatePem")
     if "-----BEGIN CERTIFICATE-----" not in ca_pem:
-        raise RuntimeError("The copied CA certificate is missing")
+        raise RuntimeError("Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again")
 
     require_tag(tags, INPUT_TAG_ADDRESS, "Input")
     require_tag(tags, OUTPUT_TAG_ADDRESS, "Output")
@@ -146,6 +153,7 @@ def load_configuration():
         "port": port,
         "ca_pem": ca_pem.encode(),
         "username": require_text(broker, "username").encode(),
+        "password": require_password(broker).encode(),  # the API key; never printed
         "telemetry_topic": require_text(topics, "telemetry").encode(),
         "commands_topic": require_text(topics, "commands").encode(),
         "results_topic": require_text(topics, "commandResults").encode(),
@@ -155,20 +163,7 @@ def load_configuration():
     }
 
 
-def load_api_key_secret():
-    buffer = bytearray(512)
-    try:
-        length = esp32.NVS(SECRET_NVS_NAMESPACE).get_blob(SECRET_NVS_KEY, buffer)
-    except OSError:
-        raise RuntimeError("SCADALGERIA API key is not provisioned in NVS")
-    secret = bytes(buffer[:length]).rstrip(b"\x00")
-    if not secret:
-        raise RuntimeError("SCADALGERIA API key in NVS is empty")
-    return secret
-
-
 CONFIG = load_configuration()
-API_KEY_SECRET = load_api_key_secret()  # exact UTF-8 bytes; never printed
 
 # One random ClientId per boot (hardware RNG); reused for every reconnect.
 CLIENT_ID = b"scada-" + hexlify(os.urandom(8))
@@ -277,7 +272,7 @@ def remember_result(command_id, error_message, applied_value):
 #   CERT_REQUIRED + server_hostname (umqtt passes the host) -> chain AND
 #   hostname are verified. The micropython-lib ssl.SSLContext defaults to
 #   CERT_NONE, so CERT_REQUIRED is set explicitly.
-#   username = copied mqtt.username, password = API-key secret
+#   username = mqtt.username, password = mqtt.password (the API key)
 #
 # There is no plaintext fallback and no "insecure" switch.
 # ============================================================================
@@ -298,7 +293,7 @@ mqtt_client = MQTTClient(
     MQTT_HOST,
     port=MQTT_PORT,
     user=CONFIG["username"],
-    password=API_KEY_SECRET,
+    password=CONFIG["password"],
     keepalive=KEEPALIVE_SECONDS,
     ssl=tls_context,
 )
@@ -710,7 +705,7 @@ def open_session():
     except MQTTException as error:
         code = error.args[0] if error.args else -1
         if code in PERMANENT_CONNACK:
-            raise PermanentFailure("MQTT CONNECT rejected (%d): check the API-key secret, its scopes and its connection binding" % code)
+            raise PermanentFailure("MQTT CONNECT rejected (%d): check the API key in the configuration file (download it again if it was replaced), its scopes and its connection" % code)
         raise OSError("MQTT CONNECT rejected (%s)" % code)
     print("MQTTS connected as", CLIENT_ID.decode(), "; subscribing to commands")
     try:

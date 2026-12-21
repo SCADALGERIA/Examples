@@ -5,13 +5,13 @@
  * current SCADALGERIA Direct Firmware protocol (MQTTS 3.1.1 + MessagePack
  * packet v2) on an ESP32:
  *
- *   1. Load the copied firmware configuration (schema v3) from SPIFFS and the
- *      separately provisioned API-key secret from NVS.
+ *   1. Load the firmware configuration file (schema v4) from SPIFFS; it
+ *      already contains the API key.
  *   2. Wait for SNTP: TLS validation, sequence numbers and command expiry all
  *      need a UTC clock.
  *   3. Open MQTT 3.1.1 over TLS with CleanSession=true, verified with the
  *      copied CA and the broker hostname.
- *   4. Authenticate with the CONNECT password (the API-key secret).
+ *   4. Authenticate with the CONNECT password (the API key from the file).
  *   5. Subscribe to the exact commands topic at QoS 1.
  *   6. Publish the digital input on change and as a heartbeat, within the
  *      copied telemetry policy.
@@ -26,7 +26,8 @@
  *
  * This is a protocol + GPIO reference, not a complete ESP-IDF project. The
  * surrounding firmware owns Wi-Fi/Ethernet (esp_netif + default event loop),
- * secret provisioning, watchdogs, OTA and production diagnostics.
+ * secure storage of the configuration file, watchdogs, OTA and production
+ * diagnostics.
  */
 
 
@@ -50,7 +51,6 @@
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "mqtt_client.h"
-#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "freertos/FreeRTOS.h"
@@ -79,29 +79,30 @@ static void stop_forever(void)
 
 
 // ============================================================================
-// STEP 2 OF 9 — COPIED CONFIGURATION (schema v3) + API-KEY SECRET
+// STEP 2 OF 9 — FIRMWARE CONFIGURATION FILE (schema v4)
 //
 //   Connections → your connection → Copy firmware configuration → Download JSON
-//   saves the non-secret "scadalgeria-firmware.json". Flash it into the SPIFFS
-//   partition so it is readable at /spiffs/scadalgeria-firmware.json:
+//   saves "scadalgeria-firmware.json". Flash it into the SPIFFS partition so
+//   it is readable at /spiffs/scadalgeria-firmware.json:
 //
-//       mqtt.host / mqtt.port / mqtt.caCertificatePem / mqtt.username
+//       mqtt.host / mqtt.port / mqtt.caCertificatePem
+//       mqtt.username / mqtt.password (the API key)
 //       mqtt.topics.telemetry / commands / commandResults
 //       telemetryPolicy.sustainedBatchesPerSecond / burstCapacity /
 //                       maxOrdinaryFramesPerBatch / heartbeatTimeoutSeconds
 //       tags[] = { address, dataType, direction [, sourceAddress] }
 //
+// The file contains the API key, so keep it private: never commit, log or
+// share it.
+//
 // The file contains the broker CA as PEM (~2 KB), so the file buffer and the
 // CA buffer below are sized for it.
-//
-// The API-key secret is never in that file. It is the MQTT CONNECT password
-// and is read from NVS namespace "scada_secret", string key "api_key".
 // ============================================================================
 
 #define CONFIG_FILE_PATH       "/spiffs/scadalgeria-firmware.json"
 #define CONFIG_FILE_MAX_BYTES  (32U * 1024U)
 #define CONFIG_SCHEMA          "scadalgeria.direct-firmware.provisioning"
-#define CONFIG_SCHEMA_VERSION  3
+#define CONFIG_SCHEMA_VERSION  4
 
 #define INPUT_TAG_ADDRESS  "di.input1"
 #define OUTPUT_TAG_ADDRESS "do.output1"
@@ -112,7 +113,7 @@ static char mqtt_username[384];
 static char telemetry_topic[256];
 static char commands_topic[256];
 static char results_topic[256];
-static char api_key_secret[512];
+static char mqtt_password[513];       // the API key (at most 512 chars): never logged
 static char client_id[23];            // "scada-" + 16 hex + NUL
 
 static uint32_t batches_per_second;
@@ -123,7 +124,7 @@ static const char *require_text(const cJSON *parent, const char *key)
 {
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(parent, key);
     if (!cJSON_IsString(value) || value->valuestring == NULL || value->valuestring[0] == '\0') {
-        ESP_LOGE(TAG, "Copied configuration field '%s' is missing or empty", key);
+        ESP_LOGE(TAG, "Configuration field '%s' is missing or empty; download the configuration again", key);
         stop_forever();
     }
     return value->valuestring;
@@ -138,6 +139,21 @@ static uint32_t require_positive_int(const cJSON *parent, const char *key)
         stop_forever();
     }
     return (uint32_t)value->valueint;
+}
+
+// SCADALGERIA API keys are 1 to 512 ASCII characters with no line breaks; the
+// broker receives the value verbatim as the MQTT CONNECT password.
+#define PASSWORD_MAX_CHARACTERS 512
+
+static const char *require_password(const cJSON *broker)
+{
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(broker, "password");
+    size_t length = cJSON_IsString(value) && value->valuestring != NULL ? strlen(value->valuestring) : 0;
+    if (length == 0 || length > PASSWORD_MAX_CHARACTERS || strpbrk(value->valuestring, "\r\n") != NULL) {
+        ESP_LOGE(TAG, "Copied configuration field 'password' must be 1 to 512 characters with no line breaks; download the configuration again");
+        stop_forever();
+    }
+    return value->valuestring;
 }
 
 static void copy_text(char *destination, size_t capacity, const char *value, const char *key)
@@ -223,7 +239,7 @@ static void load_configuration(void)
     const cJSON *schema_version = cJSON_GetObjectItemCaseSensitive(document, "schemaVersion");
     if (!cJSON_IsString(schema) || strcmp(schema->valuestring, CONFIG_SCHEMA) != 0 ||
         !cJSON_IsNumber(schema_version) || schema_version->valuedouble != CONFIG_SCHEMA_VERSION) {
-        ESP_LOGE(TAG, "Unsupported configuration; copy it again from SCADALGERIA (schema v3)");
+        ESP_LOGE(TAG, "Unsupported configuration file: download it again in SCADALGERIA (Connections → your connection → Copy firmware configuration → Download JSON)");
         stop_forever();
     }
 
@@ -245,7 +261,7 @@ static void load_configuration(void)
     }
     const char *ca_pem = require_text(broker, "caCertificatePem");
     if (strstr(ca_pem, "-----BEGIN CERTIFICATE-----") == NULL) {
-        ESP_LOGE(TAG, "The copied CA certificate is missing");
+        ESP_LOGE(TAG, "Copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
         stop_forever();
     }
 
@@ -260,6 +276,7 @@ static void load_configuration(void)
     }
     copy_text(ca_certificate_pem, sizeof(ca_certificate_pem), ca_pem, "caCertificatePem");
     copy_text(mqtt_username, sizeof(mqtt_username), require_text(broker, "username"), "username");
+    copy_text(mqtt_password, sizeof(mqtt_password), require_password(broker), "password");
     copy_text(telemetry_topic, sizeof(telemetry_topic), require_text(topics, "telemetry"), "telemetry");
     copy_text(commands_topic, sizeof(commands_topic), require_text(topics, "commands"), "commands");
     copy_text(results_topic, sizeof(results_topic), require_text(topics, "commandResults"), "commandResults");
@@ -270,21 +287,6 @@ static void load_configuration(void)
     heartbeat_interval_ms = require_positive_int(policy, "heartbeatTimeoutSeconds") * 1000U / 2U;
 
     cJSON_Delete(document);
-}
-
-static void load_api_key_secret(void)
-{
-    nvs_handle_t handle;
-    size_t length = sizeof(api_key_secret);
-    esp_err_t result = nvs_open("scada_secret", NVS_READONLY, &handle);
-    if (result == ESP_OK) {
-        result = nvs_get_str(handle, "api_key", api_key_secret, &length);
-        nvs_close(handle);
-    }
-    if (result != ESP_OK || length < 2) {  // length includes the NUL terminator
-        ESP_LOGE(TAG, "Missing required secret: NVS scada_secret/api_key");
-        stop_forever();
-    }
 }
 
 // One random ClientId per boot; reused for every reconnect of this boot.
@@ -493,7 +495,7 @@ static cached_result_t *store_result(const char *id, size_t length, bool success
 //
 //   MQTT 3.1.1, CleanSession=true, keep-alive 60 s
 //   TLS trusting only the copied CA (from memory), hostname verified
-//   username = copied mqtt.username, password = API-key secret
+//   username = mqtt.username, password = mqtt.password (the API key)
 //
 // ESP-TLS uses mbedTLS, whose ESP-IDF build has no TLS 1.0/1.1: the floor is
 // TLS 1.2 (TLS 1.3 when CONFIG_MBEDTLS_SSL_PROTO_TLS1_3 is enabled). There
@@ -516,7 +518,7 @@ static void create_mqtt_client(void)
 
         .credentials.client_id = client_id,
         .credentials.username = mqtt_username,
-        .credentials.authentication.password = api_key_secret,
+        .credentials.authentication.password = mqtt_password,
 
         .session.protocol_ver = MQTT_PROTOCOL_V_3_1_1,
         .session.disable_clean_session = false,  // CleanSession = true
@@ -1127,7 +1129,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                 esp_mqtt_connect_return_code_t code = event->error_handle->connect_return_code;
                 ESP_LOGE(TAG, "MQTT CONNECT rejected: return code %d", (int)code);
                 if (code == MQTT_CONNECTION_REFUSE_BAD_USERNAME || code == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED) {
-                    ESP_LOGE(TAG, "Check the API-key secret, its scopes and its connection binding");
+                    ESP_LOGE(TAG, "Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection");
                     atomic_store(&stop_requested, true);
                 }
             } else if (event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
@@ -1228,13 +1230,12 @@ void app_main(void)
 {
     esp_err_t nvs_result = nvs_flash_init();
     if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGE(TAG, "NVS partition needs erasing; the API-key secret must be provisioned again");
+        ESP_LOGE(TAG, "NVS partition needs erasing (Wi-Fi stores its settings there)");
     }
     ESP_ERROR_CHECK(nvs_result);
 
     initialize_digital_io();
     load_configuration();
-    load_api_key_secret();
     create_client_id();
 
     // The surrounding firmware must already have started Wi-Fi/Ethernet

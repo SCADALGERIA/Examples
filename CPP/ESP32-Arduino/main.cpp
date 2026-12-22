@@ -847,20 +847,20 @@ static bool PublishPacket(const char *topic, const std::uint8_t *packet, std::si
 
 class TokenBucket {
 public:
-    void Reset(std::uint64_t nowMs)
+    // Called once: the platform keeps counting across reconnects.
+    void Initialize(std::uint64_t nowMs)
     {
-        milliTokens_ = static_cast<std::int64_t>(burstCapacity) * 1000;
+        milliTokens_ = CapacityMilli();
         updatedMs_ = nowMs;
     }
 
     bool TryTake(std::uint64_t nowMs)
     {
-        const std::int64_t capacity = static_cast<std::int64_t>(burstCapacity) * 1000;
         // elapsed ms x tokens/s = milli-tokens
         const std::int64_t refill = static_cast<std::int64_t>(nowMs - updatedMs_) *
                                     static_cast<std::int64_t>(batchesPerSecond);
         updatedMs_ = nowMs;
-        milliTokens_ = std::min(capacity, milliTokens_ + refill);
+        milliTokens_ = std::min(CapacityMilli(), milliTokens_ + refill);
         if (milliTokens_ >= 1000) {
             milliTokens_ -= 1000;
             return true;
@@ -869,6 +869,13 @@ public:
     }
 
 private:
+    // A quarter token stays in reserve: network delay can bring two batches closer
+    // together than they were sent, and the platform discards what exceeds the limit.
+    static std::int64_t CapacityMilli()
+    {
+        return burstCapacity > 1 ? static_cast<std::int64_t>(burstCapacity) * 1000 - 250 : 1000;
+    }
+
     std::int64_t milliTokens_ = 0;
     std::uint64_t updatedMs_ = 0;
 };
@@ -1108,7 +1115,6 @@ static bool ConnectAndSubscribe()
     sessionReady = true;
     reconnectDelayMs = ReconnectMinMs;  // a healthy session resets the backoff
     lastSentValue = -1;                 // re-send after every new session
-    telemetryBucket.Reset(MonotonicMs());
     Serial.println("Session ready: telemetry and commands enabled");
     return true;
 }
@@ -1140,6 +1146,7 @@ void setup()
 
     ConfigureTlsAndMqtt();
     mqtt.onMessage(OnMqttMessage);
+    telemetryBucket.Initialize(MonotonicMs());
 }
 
 void loop()

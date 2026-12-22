@@ -562,10 +562,13 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn new(capacity: u64, refill_per_second: u64) -> Self {
+    // A quarter token stays in reserve: network delay can bring two batches closer
+    // together than they were sent, and the platform discards what exceeds the limit.
+    fn new(burst_capacity: u64, refill_per_second: u64) -> Self {
+        let capacity = (burst_capacity as f64 - 0.25).max(1.0);
         Self {
-            tokens: capacity as f64,
-            capacity: capacity as f64,
+            tokens: capacity,
+            capacity,
             refill_per_second: refill_per_second as f64,
             updated: Instant::now(),
         }

@@ -850,10 +850,13 @@ type tokenBucket struct {
 	updated                           time.Time
 }
 
+// A quarter token stays in reserve: network delay can bring two batches closer
+// together than they were sent, and the platform discards what exceeds the limit.
 func newTokenBucket() tokenBucket {
+	capacity := max(1, configuration.BurstCapacity-0.25)
 	return tokenBucket{
-		tokens:          configuration.BurstCapacity,
-		capacity:        configuration.BurstCapacity,
+		tokens:          capacity,
+		capacity:        capacity,
 		refillPerSecond: configuration.BatchesPerSecond,
 		updated:         time.Now(),
 	}

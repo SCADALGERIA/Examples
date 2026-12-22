@@ -39,7 +39,9 @@ import json
 import os
 import random
 import secrets
+import signal
 import ssl
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -333,7 +335,11 @@ def publish_packet(topic: str, body: list) -> None:
 # TsUnixMs = 0 asks the platform to stamp the capture time.
 # ============================================================================
 
-bucket_tokens = float(CONFIG["burst_capacity"])
+# A quarter token stays in reserve: network delay can bring two batches closer
+# together than they were sent, and the platform discards what exceeds the limit.
+BUCKET_CAPACITY = max(1.0, CONFIG["burst_capacity"] - 0.25)
+
+bucket_tokens = BUCKET_CAPACITY
 bucket_updated = time.monotonic()
 
 
@@ -341,7 +347,7 @@ def take_telemetry_token() -> bool:
     global bucket_tokens, bucket_updated
     now = time.monotonic()
     bucket_tokens = min(
-        float(CONFIG["burst_capacity"]),
+        BUCKET_CAPACITY,
         bucket_tokens + (now - bucket_updated) * CONFIG["batches_per_second"],
     )
     bucket_updated = now
@@ -426,6 +432,14 @@ def handle_command(payload: bytes) -> None:
 
 PERMANENT_CONNACK = {134, 135}  # paho reports 3.1.1 codes 4/5 as MQTT 5 values 134/135
 
+exit_code = 0
+
+
+def stop_permanently() -> None:
+    global exit_code
+    exit_code = 1  # tells a service manager that the client failed
+    stop_requested.set()
+
 
 def on_connect(client, _userdata, _flags, reason_code, _properties) -> None:
     global command_subscription_mid
@@ -433,7 +447,7 @@ def on_connect(client, _userdata, _flags, reason_code, _properties) -> None:
         print(f"MQTT CONNECT rejected: {reason_code}")
         if int(reason_code.value) in PERMANENT_CONNACK:
             print("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection")
-            stop_requested.set()
+            stop_permanently()
             client.disconnect()
         return
     print(f"MQTTS connected as {CLIENT_ID}; subscribing to commands")
@@ -445,7 +459,7 @@ def on_subscribe(_client, _userdata, mid, reason_codes, _properties) -> None:
         return
     if len(reason_codes) != 1 or reason_codes[0].is_failure or int(reason_codes[0].value) != 1:
         print("Command subscription refused (does the API key have the 'Read commands' scope?)")
-        stop_requested.set()
+        stop_permanently()
         return
     session_ready.set()
     print("Session ready: telemetry and commands enabled")
@@ -483,6 +497,9 @@ def connect_with_backoff() -> None:
             delay = min(delay * 2, 60.0)
 
 
+for stop_signal in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(stop_signal, lambda *_: stop_requested.set())
+
 connect_with_backoff()
 mqtt_client.loop_start()  # paho now owns reconnects (1 s .. 60 s backoff)
 
@@ -509,3 +526,5 @@ finally:
     mqtt_client.disconnect()
     mqtt_client.loop_stop()
     gpio_request.release()
+
+sys.exit(exit_code)

@@ -41,6 +41,7 @@ using System.Buffers;
 using System.Device.Gpio;
 using System.Diagnostics;
 using System.Net.Security;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -503,14 +504,17 @@ static DecodedCommand DecodeCommand(ReadOnlySequence<byte> payload)
 // Only the main loop (STEP 9) touches this state.
 // ============================================================================
 
-double bucketTokens = config.BurstCapacity;
+// A quarter token stays in reserve: network delay can bring two batches closer
+// together than they were sent, and the platform discards what exceeds the limit.
+var bucketCapacity = Math.Max(1.0, config.BurstCapacity - 0.25);
+var bucketTokens = bucketCapacity;
 var bucketUpdated = Stopwatch.GetTimestamp();
 
 bool TakeTelemetryToken()
 {
     var now = Stopwatch.GetTimestamp();
     var elapsedSeconds = Stopwatch.GetElapsedTime(bucketUpdated, now).TotalSeconds;
-    bucketTokens = Math.Min(config.BurstCapacity, bucketTokens + elapsedSeconds * config.BatchesPerSecond);
+    bucketTokens = Math.Min(bucketCapacity, bucketTokens + elapsedSeconds * config.BatchesPerSecond);
     bucketUpdated = now;
     if (bucketTokens >= 1.0)
     {
@@ -659,6 +663,11 @@ Console.CancelKeyPress += (_, eventArgs) =>
     eventArgs.Cancel = true;
     stopping.Cancel();
 };
+using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+{
+    context.Cancel = true;
+    stopping.Cancel();
+});
 
 var backoffSeconds = 1.0;
 int? lastSentValue = null;
@@ -674,7 +683,10 @@ try
             lastSentValue = null; // re-send after every new session
             var retry = await ConnectSessionAsync(stopping.Token);
             if (retry == false)
+            {
+                Environment.ExitCode = 1; // tells a service manager that the client failed
                 break;
+            }
             if (retry == true)
             {
                 var delay = backoffSeconds + Random.Shared.NextDouble() * backoffSeconds / 2;
@@ -710,7 +722,7 @@ try
 }
 catch (OperationCanceledException) when (stopping.IsCancellationRequested)
 {
-    // Ctrl+C
+    // Ctrl+C / SIGTERM
 }
 finally
 {

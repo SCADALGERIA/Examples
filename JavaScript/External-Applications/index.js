@@ -347,13 +347,17 @@ function publishPacket(topic, body) {
 // The frame and batch arrays are allocated once and updated in place.
 // ============================================================================
 
-let bucketTokens = CONFIG.burstCapacity;
+// A quarter token stays in reserve: network delay can bring two batches closer
+// together than they were sent, and the platform discards what exceeds the limit.
+const BUCKET_CAPACITY = Math.max(1, CONFIG.burstCapacity - 0.25);
+
+let bucketTokens = BUCKET_CAPACITY;
 let bucketUpdatedMs = performance.now();
 
 function takeTelemetryToken() {
   const nowMs = performance.now();
   bucketTokens = Math.min(
-    CONFIG.burstCapacity,
+    BUCKET_CAPACITY,
     bucketTokens + ((nowMs - bucketUpdatedMs) / 1000) * CONFIG.batchesPerSecond,
   );
   bucketUpdatedMs = nowMs;
@@ -556,11 +560,13 @@ function shutdown() {
   stopped = true;
   clearInterval(sampleTimer);
   clearTimeout(reconnectTimer);
-  mqttClient.end(false, () => {
+  const exit = () => {
     digitalInput.close();
     digitalOutput.close();
     process.exit(0);
-  });
+  };
+  mqttClient.end(false, exit);
+  setTimeout(exit, 2_000); // never wait forever for a publish that is not acknowledged
 }
 
 process.on("SIGINT", shutdown);

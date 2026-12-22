@@ -942,20 +942,20 @@ static const char *DecodeCommand(const std::uint8_t *payload, std::size_t length
 
 class TokenBucket {
 public:
-    void Reset(std::uint64_t nowMs)
+    // Called once: the platform keeps counting across reconnects.
+    void Initialize(std::uint64_t nowMs)
     {
-        milliTokens_ = static_cast<std::int64_t>(ScadaConfig::burstCapacity) * 1000;
+        milliTokens_ = CapacityMilli();
         updatedMs_ = nowMs;
     }
 
     bool TryTake(std::uint64_t nowMs)
     {
-        const std::int64_t capacity = static_cast<std::int64_t>(ScadaConfig::burstCapacity) * 1000;
         // elapsed ms x tokens/s = milli-tokens
         const std::int64_t refill = static_cast<std::int64_t>(nowMs - updatedMs_) *
                                     static_cast<std::int64_t>(ScadaConfig::batchesPerSecond);
         updatedMs_ = nowMs;
-        milliTokens_ = std::min(capacity, milliTokens_ + refill);
+        milliTokens_ = std::min(CapacityMilli(), milliTokens_ + refill);
         if (milliTokens_ >= 1000) {
             milliTokens_ -= 1000;
             return true;
@@ -964,6 +964,13 @@ public:
     }
 
 private:
+    // A quarter token stays in reserve: network delay can bring two batches closer
+    // together than they were sent, and the platform discards what exceeds the limit.
+    static std::int64_t CapacityMilli()
+    {
+        return ScadaConfig::burstCapacity > 1 ? static_cast<std::int64_t>(ScadaConfig::burstCapacity) * 1000 - 250 : 1000;
+    }
+
     std::int64_t milliTokens_ = 0;
     std::uint64_t updatedMs_ = 0;
 };
@@ -1226,6 +1233,7 @@ static void ScadalgeriaTask(void *)
     int lastSentValue = -1;
     bool pending = false;
     std::uint64_t nextHeartbeatMs = 0;
+    telemetryBucket.Initialize(MonotonicMs());
 
     for (;;) {
         const std::uint64_t now = MonotonicMs();
@@ -1252,7 +1260,6 @@ static void ScadalgeriaTask(void *)
         if (ready && !wasReady) {
             reconnectDelayMs = ReconnectMinMs;  // a healthy session resets the backoff
             lastSentValue = -1;                 // re-send after every new session
-            telemetryBucket.Reset(now);
         }
         wasReady = ready;
 

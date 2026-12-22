@@ -528,13 +528,16 @@ public final class Main {
     // Only the main loop (STEP 9) touches this state.
     // ========================================================================
 
+    // A quarter token stays in reserve: network delay can bring two batches closer
+    // together than they were sent, and the platform discards what exceeds the limit.
+    private static double bucketCapacity;
     private static double bucketTokens;
     private static long bucketUpdatedNanos;
 
     private static boolean takeTelemetryToken() {
         long now = System.nanoTime();
         double elapsedSeconds = (now - bucketUpdatedNanos) / 1e9;
-        bucketTokens = Math.min(config.burstCapacity(), bucketTokens + elapsedSeconds * config.batchesPerSecond());
+        bucketTokens = Math.min(bucketCapacity, bucketTokens + elapsedSeconds * config.batchesPerSecond());
         bucketUpdatedNanos = now;
         if (bucketTokens >= 1.0) {
             bucketTokens -= 1.0;
@@ -690,12 +693,14 @@ public final class Main {
 
         Thread mainThread = Thread.currentThread();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (stopRequested) return; // main already stopped by itself
             stopRequested = true;
             mainThread.interrupt();
             try { mainThread.join(5_000); } catch (InterruptedException ignored) { }
         }));
 
-        bucketTokens = config.burstCapacity();
+        bucketCapacity = Math.max(1.0, config.burstCapacity() - 0.25);
+        bucketTokens = bucketCapacity;
         bucketUpdatedNanos = System.nanoTime();
         long heartbeatNanos = config.heartbeatSeconds() * 1_000_000_000L / 2;
 
@@ -703,15 +708,22 @@ public final class Main {
         int lastSentValue = -1;
         long nextHeartbeat = System.nanoTime();
         boolean pending = false;
+        boolean permanentFailure = false;
 
         try {
             while (!stopRequested) {
                 if (!mqttClient.isConnected()) {
                     lastSentValue = -1; // re-send after every new session
                     SessionOutcome outcome = connectSession();
-                    if (outcome == SessionOutcome.STOP) break;
+                    if (outcome == SessionOutcome.STOP) {
+                        permanentFailure = true;
+                        break;
+                    }
                     if (outcome == SessionOutcome.RETRY) {
-                        if (mqttClient.isConnected()) mqttClient.disconnect().waitForCompletion();
+                        try {
+                            if (mqttClient.isConnected()) mqttClient.disconnect().waitForCompletion();
+                        } catch (MqttException ignored) { // the connection dropped at the same moment
+                        }
                         double delay = backoffSeconds + ThreadLocalRandom.current().nextDouble() * backoffSeconds / 2;
                         System.out.printf("Retrying in %.0f s%n", delay);
                         Thread.sleep((long) (delay * 1000));
@@ -746,6 +758,11 @@ public final class Main {
             } catch (MqttException ignored) {
             }
             shutdownDigitalIo();
+        }
+
+        if (permanentFailure) {
+            stopRequested = true;
+            System.exit(1); // tells a service manager that the client failed
         }
     }
 }

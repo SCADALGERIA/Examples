@@ -914,6 +914,10 @@ static bool decode_command(const uint8_t *payload, size_t length, command_t *com
 /* nothing queues. TsUnixMs = 0 asks the platform to stamp the capture time.  */
 /* ========================================================================== */
 
+/* A quarter token stays in reserve: network delay can bring two batches      */
+/* closer together than they were sent, and the platform discards what        */
+/* exceeds the limit.                                                         */
+static double bucket_capacity;
 static double bucket_tokens;
 static uint64_t bucket_updated_ms;
 
@@ -934,14 +938,15 @@ static bool mqtt_publish(const char *topic, const packet_writer_t *writer)
 
 static void initialize_token_bucket(void)
 {
-    bucket_tokens = configuration.burst_capacity;
+    bucket_capacity = configuration.burst_capacity > 1.0 ? configuration.burst_capacity - 0.25 : 1.0;
+    bucket_tokens = bucket_capacity;
     bucket_updated_ms = monotonic_milliseconds();
 }
 
 static bool take_telemetry_token(uint64_t now_ms)
 {
     bucket_tokens += (double)(now_ms - bucket_updated_ms) / 1000.0 * configuration.batches_per_second;
-    if (bucket_tokens > configuration.burst_capacity) bucket_tokens = configuration.burst_capacity;
+    if (bucket_tokens > bucket_capacity) bucket_tokens = bucket_capacity;
     bucket_updated_ms = now_ms;
     if (bucket_tokens >= 1.0) { bucket_tokens -= 1.0; return true; }
     return false;

@@ -554,7 +554,9 @@ def decode_command(payload):
 # TsUnixMs = 0 asks the platform to stamp the capture time.
 # ============================================================================
 
-BUCKET_CAPACITY_MILLI = CONFIG["burst_capacity"] * 1000
+# A quarter token stays in reserve: network delay can bring two batches closer
+# together than they were sent, and the platform discards what exceeds the limit.
+BUCKET_CAPACITY_MILLI = max(1000, CONFIG["burst_capacity"] * 1000 - 250)
 BUCKET_REFILL_MILLI_PER_MS = CONFIG["batches_per_second"]  # tokens/s == milli-tokens/ms
 
 bucket_milli_tokens = BUCKET_CAPACITY_MILLI

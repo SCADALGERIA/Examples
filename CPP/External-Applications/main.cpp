@@ -884,8 +884,10 @@ static bool decodeCommand(std::span<const std::uint8_t> payload, Command &comman
 class TokenBucket
 {
 public:
-    TokenBucket(double ratePerSecond, double capacity)
-        : rate_(ratePerSecond), capacity_(capacity), tokens_(capacity), updated_(std::chrono::steady_clock::now()) {}
+    // A quarter token stays in reserve: network delay can bring two batches closer
+    // together than they were sent, and the platform discards what exceeds the limit.
+    TokenBucket(double ratePerSecond, double burstCapacity)
+        : rate_(ratePerSecond), capacity_(std::max(1.0, burstCapacity - 0.25)), tokens_(capacity_), updated_(std::chrono::steady_clock::now()) {}
 
     bool take(std::chrono::steady_clock::time_point now)
     {

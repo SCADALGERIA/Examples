@@ -901,15 +901,23 @@ static const char *decode_command(const uint8_t *payload, size_t length, command
 static int64_t bucket_milli_tokens;
 static uint64_t bucket_updated_ms;
 
-static void reset_token_bucket(void)
+// A quarter token stays in reserve: network delay can bring two batches closer
+// together than they were sent, and the platform discards what exceeds the limit.
+static int64_t bucket_capacity_milli(void)
 {
-    bucket_milli_tokens = (int64_t)burst_capacity * 1000;
+    return burst_capacity > 1 ? (int64_t)burst_capacity * 1000 - 250 : 1000;
+}
+
+// Called once: the platform keeps counting across reconnects.
+static void initialize_token_bucket(void)
+{
+    bucket_milli_tokens = bucket_capacity_milli();
     bucket_updated_ms = monotonic_ms();
 }
 
 static bool take_telemetry_token(uint64_t now_ms)
 {
-    int64_t capacity = (int64_t)burst_capacity * 1000;
+    int64_t capacity = bucket_capacity_milli();
     // elapsed ms x tokens/s = milli-tokens
     int64_t refill = (int64_t)(now_ms - bucket_updated_ms) * (int64_t)batches_per_second;
     bucket_updated_ms = now_ms;
@@ -1180,6 +1188,7 @@ static void scadalgeria_task(void *argument)
     int last_sent_value = -1;
     bool pending = false;
     uint64_t next_heartbeat_ms = 0;
+    initialize_token_bucket();
 
     for (;;) {
         uint64_t now = monotonic_ms();
@@ -1206,7 +1215,6 @@ static void scadalgeria_task(void *argument)
         if (ready && !was_ready) {
             reconnect_delay_ms = RECONNECT_MIN_MS;  // a healthy session resets the backoff
             last_sent_value = -1;                   // re-send after every new session
-            reset_token_bucket();
         }
         was_ready = ready;
 

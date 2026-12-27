@@ -11,7 +11,7 @@ Single-file clients that connect a device or an application **directly** to SCAD
 
 Want to try a connection before writing code? Use the [Client Emulator](https://github.com/SCADALGERIA/Client-Emulator).
 
-[SCADALGERIA](https://scadalgeria.com) is a cloud SCADA and Industrial IoT platform for real-time supervision and control, and it is live: [create your workspace](https://app.scadalgeria.com/auth/register) · [open the app](https://app.scadalgeria.com) · [read the documentation](https://docs.scadalgeria.com).
+[SCADALGERIA](https://scadalgeria.com) is a cloud SCADA and Industrial IoT platform for real-time supervision and control. [Create your workspace](https://app.scadalgeria.com/auth/register) · [Open the app](https://app.scadalgeria.com) · [Documentation](https://docs.scadalgeria.com)
 
 ## Prepare SCADALGERIA
 

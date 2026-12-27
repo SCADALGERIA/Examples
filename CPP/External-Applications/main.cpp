@@ -527,37 +527,28 @@ private:
 constexpr int MqttQos = 1;
 constexpr auto KeepAlive = 60s;
 constexpr auto ConnectTimeout = 15s;
-constexpr auto PublishTimeout = 10s;
+constexpr auto OperationTimeout = 20s;                    // longer than ConnectTimeout, so no connect is left running
 
 class PrivateCaFile
 {
 public:
-    explicit PrivateCaFile(const std::string &pem)
+    explicit PrivateCaFile(std::string pem) : pem_(std::move(pem))
     {
         if (OpenSSL_version_num() < 0x30000000L)
             throw std::runtime_error("OpenSSL 3.0 or newer is required (TLS 1.2 minimum)");
-
-        const char *directory = std::getenv("TMPDIR");
-        path_ = std::string(directory != nullptr && *directory != '\0' ? directory : "/tmp") + "/scadalgeria-ca-XXXXXX";
-
-        const int descriptor = ::mkstemp(path_.data());   // created with mode 0600
-        if (descriptor < 0)
-        {
-            path_.clear();
-            throw std::runtime_error("Unable to create the private CA file");
-        }
-        const bool written = ::fchmod(descriptor, 0600) == 0
-            && ::write(descriptor, pem.data(), pem.size()) == static_cast<ssize_t>(pem.size());
-        if (::close(descriptor) != 0 || !written)
-        {
-            remove();
-            throw std::runtime_error("Unable to write the private CA file");
-        }
+        write();
     }
 
     PrivateCaFile(const PrivateCaFile &) = delete;
     PrivateCaFile &operator=(const PrivateCaFile &) = delete;
     ~PrivateCaFile() { remove(); }
+
+    // Paho reads the file again at every connect, and a system that cleans /tmp can delete it
+    // while a long session is open.
+    void ensure()
+    {
+        if (path_.empty() || ::access(path_.c_str(), R_OK) != 0) write();
+    }
 
     const std::string &path() const { return path_; }
 
@@ -568,6 +559,27 @@ public:
     }
 
 private:
+    void write()
+    {
+        const char *directory = std::getenv("TMPDIR");
+        path_ = std::string(directory != nullptr && *directory != '\0' ? directory : "/tmp") + "/scadalgeria-ca-XXXXXX";
+
+        const int descriptor = ::mkstemp(path_.data());   // created with mode 0600
+        if (descriptor < 0)
+        {
+            path_.clear();
+            throw std::runtime_error("Unable to create the private CA file");
+        }
+        const bool written = ::fchmod(descriptor, 0600) == 0
+            && ::write(descriptor, pem_.data(), pem_.size()) == static_cast<ssize_t>(pem_.size());
+        if (::close(descriptor) != 0 || !written)
+        {
+            remove();
+            throw std::runtime_error("Unable to write the private CA file");
+        }
+    }
+
+    std::string pem_;
     std::string path_;
 };
 
@@ -581,7 +593,8 @@ static mqtt::connect_options buildConnectOptions(
         .enable_server_cert_auth(true)                   // verify the certificate chain
         .verify(true)                                    // verify the host name
         .ssl_version(MQTT_SSL_VERSION_TLS_1_2)
-        .error_handler([](const std::string &message) { std::cerr << "TLS: " << message << '\n'; })
+        // No error_handler: Paho C++ 1.7.0 calls it through a pointer to options that no longer
+        // exist, and every TLS failure would crash the client.
         .finalize();
 
     return mqtt::connect_options_builder()
@@ -990,7 +1003,7 @@ private:
         {
         case Value::Kind::Bool: bit = value.boolean ? 1 : 0; return true;
         case Value::Kind::Int: bit = static_cast<int>(value.integer); return value.integer == 0 || value.integer == 1;
-        case Value::Kind::Float: bit = static_cast<int>(value.number); return value.number == 0.0 || value.number == 1.0;
+        case Value::Kind::Float: bit = value.number == 1.0 ? 1 : 0; return value.number == 0.0 || value.number == 1.0;
         default: return false;
         }
     }
@@ -1101,11 +1114,12 @@ static std::atomic<bool> stopRequested{false};
 
 enum class SessionOutcome { Ready, Retry, Stop };
 
-static SessionOutcome openSession(mqtt::client &client, const mqtt::connect_options &options, const Configuration &configuration, const std::string &clientId)
+static SessionOutcome openSession(mqtt::client &client, PrivateCaFile &caFile, const Configuration &configuration, const std::string &clientId)
 {
     try
     {
-        client.connect(options);
+        caFile.ensure();
+        client.connect(buildConnectOptions(configuration, caFile));
     }
     catch (const mqtt::exception &error)
     {
@@ -1117,6 +1131,12 @@ static SessionOutcome openSession(mqtt::client &client, const mqtt::connect_opti
             return SessionOutcome::Stop;
         }
         std::cerr << "Connect failed: " << error.what() << '\n';
+        if (client.is_connected()) try { client.disconnect(); } catch (const mqtt::exception &) {}
+        return SessionOutcome::Retry;
+    }
+    catch (const std::runtime_error &error)            // the CA file could not be written again
+    {
+        std::cerr << error.what() << '\n';
         return SessionOutcome::Retry;
     }
     std::cout << "MQTTS connected as " << clientId << "; subscribing to commands\n";
@@ -1172,11 +1192,10 @@ int main()
         const char *gpioChip = std::getenv("SCADALGERIA_GPIO_CHIP");
         DigitalIo io(gpioChip != nullptr && *gpioChip != '\0' ? gpioChip : "/dev/gpiochip0");
 
-        const PrivateCaFile caFile(configuration.caPem);
-        const auto options = buildConnectOptions(configuration, caFile);
+        PrivateCaFile caFile(configuration.caPem);
         const std::string serverUri = "ssl://" + configuration.host + ":" + std::to_string(configuration.port);
         mqtt::client client(serverUri, clientId, mqtt::create_options(MQTTVERSION_3_1_1));
-        client.set_timeout(PublishTimeout);
+        client.set_timeout(OperationTimeout);
 
         ScadalgeriaDevice device(configuration, client, io);
         double reconnectDelay = 1.0;
@@ -1187,7 +1206,7 @@ int main()
         {
             if (!sessionReady)
             {
-                const auto outcome = openSession(client, options, configuration, clientId);
+                const auto outcome = openSession(client, caFile, configuration, clientId);
                 if (outcome == SessionOutcome::Stop) { permanentFailure = true; break; }
                 if (outcome == SessionOutcome::Retry) { waitBeforeReconnect(reconnectDelay); continue; }
                 sessionReady = true;

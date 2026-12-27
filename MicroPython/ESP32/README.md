@@ -91,7 +91,7 @@ Command rejected: Command expired
 2. **Configuration file** — validate the v4 JSON once; the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host/port/CA/username/password/topics/policy are kept, as bytes.
 3. **Local digital I/O** — read GPIO4, write GPIO18.
 4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)` with no flash writes (ESP32's 2000 epoch converted to Unix ms); 64-slot ring + dict index for O(1) dedupe.
-5. **TLS + MQTT session** — `ssl.SSLContext` with `CERT_REQUIRED`, CA PEM loaded from memory, hostname verified, MQTT 3.1.1, CleanSession, password = `mqtt.password`; waits for Wi-Fi + NTP.
+5. **TLS + MQTT session** — `ssl.SSLContext` with `CERT_REQUIRED`, CA PEM loaded from memory, hostname verified, MQTT 3.1.1, CleanSession, password = `mqtt.password`; waits for Wi-Fi + NTP, then synchronizes the clock every 6 hours.
 6. **Packet codec** — in-file MessagePack: the telemetry packet is a fixed bytearray patched in place; results go into one preallocated buffer; the decoder accepts every MessagePack type and skips the Timestamp extension.
 7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, integer token bucket from the copied policy, pending flag instead of a queue.
 8. **Commands** — callback parks the payload in a 4-slot inbox; main loop: decode → dedupe → validate → actuate → cache → result.
@@ -133,15 +133,16 @@ ESP32: GPIO **4** input with the internal pull-up, switch to GND, active-low (a 
 
 ## 🧠 Memory notes
 
-- `scadalgeria-firmware.json` contains the CA certificate PEM (~2 KB). It is parsed once at boot; only the needed fields are kept, the PEM is handed to mbedTLS (which keeps its own parsed copy) and then released.
+- `scadalgeria-firmware.json` contains the CA certificate PEM (about 6 KB, three certificates). It is parsed once at boot; only the needed fields are kept, the PEM is handed to mbedTLS (which keeps its own parsed copy) and then released.
 - Fixed buffers: the 48-byte telemetry packet, a ~1.2 KB result buffer, a 64-slot result cache and a 4-slot command inbox — nothing grows after boot except short-lived decode objects.
 - The TLS session itself (mbedTLS record buffers and handshake) needs far more RAM than the CA; run this on a clean boot and keep large allocations out of the same firmware, or use a board with PSRAM.
 
 ## 🛡️ Production remarks
 
 - **Store the file securely on production units.** The configuration file holds the API key in plain text, so anyone with physical access to an unprotected board can read it. Enable ESP32 flash encryption (and secure boot) and keep the file on an encrypted partition: NVS with NVS encryption, or an encrypted file system. On MicroPython this needs a firmware build with flash encryption enabled; the stock firmware stores files unencrypted. Never keep it in source control or on an unencrypted file system. Give each device its own API key.
-- NTP is mandatory: TLS validation, sequence numbers and command expiry depend on UTC time. `ntptime` uses `pool.ntp.org` by default; set `ntptime.host` for a private server.
+- NTP is mandatory: TLS validation, sequence numbers and command expiry depend on UTC time. `ntptime` uses `pool.ntp.org` by default; set `ntptime.host` for a private server. The clock is synchronized at boot and every 6 hours. A failed request is tried again after 5 minutes and the session stays open; the loop pauses briefly while it waits for DNS and NTP.
 - `umqtt.simple` blocks while it waits for a PUBACK, and its sockets have no read timeout after the connect. Run a `machine.WDT` in production so a stalled link resets the board.
+- `umqtt.simple` never wraps its 16-bit packet id. The snippet resets it before it reaches the limit (`prepare_packet_id`); keep that call before every publish and subscribe you add.
 - `umqtt.simple` only reports a SUBACK refusal (0x80); it does not expose the granted QoS.
 - The command-result cache is in RAM. That is safe for this idempotent set-state output; a non-idempotent actuator needs a durable command journal.
 - Run one client per connection: when a second client connects with the same API key, it takes over and the first one is disconnected.

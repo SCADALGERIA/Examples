@@ -267,7 +267,9 @@ mqtt_client = mqtt.Client(
 )
 mqtt_client.tls_set_context(tls_context)
 mqtt_client.username_pw_set(CONFIG["username"], password=CONFIG["password"].reveal())
-mqtt_client.reconnect_delay_set(min_delay=1, max_delay=60)
+# paho doubles this delay after each failure but adds no jitter. The random part keeps
+# many devices from reconnecting at the same moment.
+mqtt_client.reconnect_delay_set(min_delay=random.uniform(1, 1.5), max_delay=random.uniform(60, 90))
 
 session_ready = threading.Event()
 stop_requested = threading.Event()
@@ -433,6 +435,7 @@ def handle_command(payload: bytes) -> None:
 PERMANENT_CONNACK = {134, 135}  # paho reports 3.1.1 codes 4/5 as MQTT 5 values 134/135
 
 exit_code = 0
+unready_delay = 1.0  # grows while the broker accepts CONNECT but closes the link before SUBACK
 
 
 def stop_permanently() -> None:
@@ -451,23 +454,36 @@ def on_connect(client, _userdata, _flags, reason_code, _properties) -> None:
             client.disconnect()
         return
     print(f"MQTTS connected as {CLIENT_ID}; subscribing to commands")
+    # Without this, paho sends every unacknowledged packet of the old session at once, far
+    # over the telemetry policy. The main loop sends the current value again, and the
+    # platform delivers an unanswered command again (answered from the cache).
+    client.drop_out_messages()
     _, command_subscription_mid = client.subscribe(COMMANDS_TOPIC, qos=1)
 
 
 def on_subscribe(_client, _userdata, mid, reason_codes, _properties) -> None:
+    global unready_delay
     if mid != command_subscription_mid:
         return
     if len(reason_codes) != 1 or reason_codes[0].is_failure or int(reason_codes[0].value) != 1:
         print("Command subscription refused (does the API key have the 'Read commands' scope?)")
         stop_permanently()
         return
+    unready_delay = 1.0
     session_ready.set()
     print("Session ready: telemetry and commands enabled")
 
 
 def on_disconnect(_client, _userdata, _flags, reason_code, _properties) -> None:
+    global command_subscription_mid, unready_delay
+    subscription_failed = command_subscription_mid is not None and not session_ready.is_set()
+    command_subscription_mid = None
     session_ready.clear()
     print(f"MQTT disconnected: {reason_code}")
+    # paho starts its backoff again at every accepted CONNECT, so this case needs its own delay.
+    if subscription_failed and not stop_requested.is_set():
+        stop_requested.wait(unready_delay + random.uniform(0, unready_delay / 2))
+        unready_delay = min(unready_delay * 2, 60.0)
 
 
 def on_message(_client, _userdata, message) -> None:
@@ -501,14 +517,14 @@ for stop_signal in (signal.SIGINT, signal.SIGTERM):
     signal.signal(stop_signal, lambda *_: stop_requested.set())
 
 connect_with_backoff()
-mqtt_client.loop_start()  # paho now owns reconnects (1 s .. 60 s backoff)
+mqtt_client.loop_start()  # paho now owns reconnects (1 s .. 60 s backoff + jitter)
 
 try:
     last_sent_value = None
     next_heartbeat = 0.0
     pending = False
     while not stop_requested.is_set():
-        if not session_ready.wait(timeout=1.0):
+        if not session_ready.wait(timeout=0.5):  # shorter than the reconnect delay, so no new session is missed
             last_sent_value = None  # re-send after every new session
             continue
 
@@ -517,9 +533,12 @@ try:
         if value != last_sent_value or now >= next_heartbeat:
             pending = True
         if pending and take_telemetry_token():
-            publish_digital_input(value)
-            last_sent_value, pending = value, False
-            next_heartbeat = now + HEARTBEAT_INTERVAL_SECONDS
+            try:
+                publish_digital_input(value)
+                last_sent_value, pending = value, False
+                next_heartbeat = now + HEARTBEAT_INTERVAL_SECONDS
+            except RuntimeError as error:  # the connection just dropped: the value stays pending
+                print(f"Telemetry publish failed: {error}")
 
         time.sleep(0.05)  # 20 Hz input sampling; telemetry is still policy-limited
 finally:

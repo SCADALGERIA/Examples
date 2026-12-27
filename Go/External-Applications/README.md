@@ -85,7 +85,7 @@ Command rejected: Command expired
 6. **Packet codec** — fixed telemetry/result shapes appended into reused buffers; commands decoded in place, the Timestamp extension (type -1) is skipped.
 7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, token bucket from the copied policy.
 8. **Commands** — dedupe → validate → actuate → cache → result.
-9. **Lifecycle** — connect with backoff and jitter, permanent CONNACK/SUBACK failures stop, main loop.
+9. **Lifecycle** — connect and reconnect with backoff and jitter, permanent CONNACK/SUBACK failures stop, main loop.
 
 ## 📦 Runtime and package versions
 

@@ -92,7 +92,7 @@ Command rejected: Command expired
 
 ### Trust anchor file
 
-Paho MQTT C only accepts the CA as a **file path** (`MQTTClient_SSLOptions.trustStore`). The snippet therefore writes the copied `caCertificatePem` once at startup to a private temporary file (`$TMPDIR/scadalgeria-ca-XXXXXX`, created by `mkstemp` with mode `0600`) and deletes it at exit (normal exit, `SIGINT`, `SIGTERM`, or a configuration error). A `SIGKILL` or power loss can leave that file behind; it holds only the public CA certificate, never the API key. Because a trust store is given, Paho does not load the system CA store, so only the copied CA is trusted.
+Paho MQTT C only accepts the CA as a **file path** (`MQTTClient_SSLOptions.trustStore`). The snippet therefore writes the copied `caCertificatePem` at startup to a private temporary file (`$TMPDIR/scadalgeria-ca-XXXXXX`, created by `mkstemp` with mode `0600`) and deletes it at exit (normal exit, `SIGINT`, `SIGTERM`, or a configuration error). If the system cleans `/tmp` while the client runs, the file is written again before the next connect. A `SIGKILL` or power loss can leave that file behind; it holds only the public CA certificate, never the API key. Because a trust store is given, Paho does not load the system CA store, so only the copied CA is trusted.
 
 ### Allocation profile
 

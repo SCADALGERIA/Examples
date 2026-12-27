@@ -112,7 +112,7 @@ Pi4J 4 requires Java 25 or newer. The pin builder uses Pi4J's `bcm(...)` (4.0.2 
 ## 🧩 Package APIs used
 
 ```java
-CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(pemBytes))
+CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(pemBytes))
 KeyStore.setCertificateEntry(alias, ca); TrustManagerFactory.init(keyStore)
 SSLContext.getInstance("TLS").init(null, trustManagers, new SecureRandom())
 MqttConnectOptions.setMqttVersion(MqttConnectOptions.MQTT_VERSION_3_1_1)

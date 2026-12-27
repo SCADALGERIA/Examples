@@ -94,8 +94,9 @@
 // The file contains the API key, so keep it private: never commit, log or
 // share it.
 //
-// The file contains the broker CA as PEM (~2 KB): the JSON document is parsed
-// once at startup (heap, then freed) and the CA is kept in a static buffer.
+// The file contains the broker CA as PEM (about 6 KB, three certificates): the
+// JSON document is parsed once at startup (heap, then freed) and the CA is kept
+// in one heap copy of its exact size, so it has no fixed limit here.
 // ============================================================================
 
 constexpr const char *ConfigFilePath = "/scadalgeria-firmware.json";
@@ -107,7 +108,7 @@ constexpr std::string_view OutputTagAddress = "do.output1";
 
 char mqttHost[256]{};
 std::uint16_t mqttPort = 0;
-char caCertificatePem[4096]{};   // WiFiClientSecure keeps a pointer: must stay alive
+const char *caCertificatePem = nullptr;  // heap copy; WiFiClientSecure keeps the pointer: never freed
 char mqttUsername[384]{};
 char telemetryTopic[256]{};
 char commandsTopic[256]{};
@@ -188,7 +189,7 @@ static void LoadConfiguration()
         StopForever("missing /scadalgeria-firmware.json; download it from SCADALGERIA");
     }
 
-    // Startup only: the document (incl. the ~2 KB CA PEM) is freed on return.
+    // Startup only: the document (incl. the CA PEM) is freed on return.
     JsonDocument document;
     const DeserializationError error = deserializeJson(document, file);
     file.close();
@@ -214,9 +215,13 @@ static void LoadConfiguration()
     if (port > 65535 || port == 1883) {
         StopForever("the copied port is not an MQTTS port");
     }
-    CopyRequiredText(broker, "caCertificatePem", caCertificatePem);
-    if (std::strstr(caCertificatePem, "-----BEGIN CERTIFICATE-----") == nullptr) {
+    const char *caPem = broker["caCertificatePem"] | "";
+    if (std::strstr(caPem, "-----BEGIN CERTIFICATE-----") == nullptr) {
         StopForever("copied configuration field 'caCertificatePem' does not contain a PEM certificate; download the configuration again");
+    }
+    caCertificatePem = strdup(caPem);
+    if (caCertificatePem == nullptr) {
+        StopForever("not enough memory for the CA certificates");
     }
 
     RequireTag(tags, InputTagAddress, "Input");
@@ -1159,7 +1164,7 @@ void loop()
             Serial.println("MQTT disconnected");
             ScheduleReconnect(now);
         } else if (now >= nextConnectAttemptMs && WiFi.status() == WL_CONNECTED && !ConnectAndSubscribe()) {
-            ScheduleReconnect(now);
+            ScheduleReconnect(MonotonicMs());  // the attempt itself can take longer than the delay
         }
         delay(10);
         return;

@@ -78,7 +78,7 @@ Command rejected: Command expired
 6. **Packet codec** — one reused `msgpack.Packer`; strict command-packet decoding.
 7. **Telemetry** — on change, heartbeat every `heartbeatTimeoutSeconds / 2`, token bucket from the copied policy.
 8. **Commands** — dedupe → validate → actuate → cache → result.
-9. **Lifecycle** — connect with backoff, permanent CONNACK failures stop, main loop.
+9. **Lifecycle** — connect and reconnect with backoff and jitter, permanent CONNACK failures stop, main loop. A new session drops the unacknowledged packets of the old one and sends the current value.
 
 ## 📦 Runtime and package versions
 
@@ -95,6 +95,8 @@ Command rejected: Command expired
 ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=ca_pem)   # CA from memory, hostname check on
 mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=..., protocol=mqtt.MQTTv311, clean_session=True)
 Client.tls_set_context(ctx); Client.username_pw_set(username, password=config_password)
+Client.reconnect_delay_set(min_delay=..., max_delay=...)             # paho owns reconnects
+Client.drop_out_messages()                                           # on_connect: nothing old is sent again
 Client.subscribe(topic, qos=1) -> (rc, mid);  on_subscribe(..., mid, reason_codes, ...)
 Client.publish(topic, payload, qos=1, retain=False)
 msgpack.Packer(use_bin_type=True, autoreset=True).pack(obj) -> bytes

@@ -61,10 +61,10 @@ spiffs_create_partition_image(spiffs ../data FLASH_IN_PROJECT)
 
    The file is then readable at **`/spiffs/scadalgeria-firmware.json`**. Plain SPIFFS is for bench tests; for production units see [Production remarks](#️-production-remarks).
 
-4. Start Wi-Fi before the client runs. For a bench test, the ESP-IDF example helper is enough: add `set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)` to the top-level `CMakeLists.txt`, set the SSID in menuconfig, and call `esp_netif_init()`, `esp_event_loop_create_default()` and `example_connect()` at the start of `app_main()`.
+4. Start Wi-Fi before the client runs. For a bench test, the ESP-IDF example helper is enough: add `set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)` to the top-level `CMakeLists.txt`, set the SSID in menuconfig, and call `esp_netif_init()`, `esp_event_loop_create_default()` and `example_connect()` in `app_main()`, just before `xTaskCreate()` (include `protocol_examples_common.h`).
 5. `idf.py -p PORT flash monitor` and look for `Session ready: telemetry and commands enabled`.
 
-The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (~2 KB), so the snippet reads files up to 32 KB and keeps the CA in a 4 KB static buffer:
+The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (about 6 KB, three certificates). The snippet reads files up to 32 KB (about 200 tags) and keeps the CA in one heap copy of its exact size:
 
 ```json
 {
@@ -129,7 +129,7 @@ ESP-IDF adds its usual log prefix to each line.
 ## 🧩 Source walkthrough
 
 1. **Imports** — ESP-IDF components plus the registry ESP-MQTT and cJSON components; no MessagePack library.
-2. **Configuration file** — validate the v4 JSON once (schema, port ≠ 1883, CA present, the two tags); the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host/port (as an `mqtts://` URI), CA, username, API key, three topics and the policy numbers are kept, in static buffers; create `scada-<16 hex>` as ClientId.
+2. **Configuration file** — validate the v4 JSON once (schema, port ≠ 1883, CA present, the two tags); the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host/port (as an `mqtts://` URI), CA, username, API key, three topics and the policy numbers are kept, in static buffers (the CA: one heap copy of its exact size); create `scada-<16 hex>` as ClientId.
 3. **Local digital I/O** — GPIO4 input with pull-up (active-low), GPIO18 output, OFF at boot.
 4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)` under a spinlock, no flash writes; 64-entry command-result cache: fixed ring + 128-slot open-addressing index, O(1) lookup/insert/evict, no heap.
 5. **TLS + MQTT session** — `broker.address.uri`, `broker.verification.certificate` (CA from memory, hostname checked), username + password (`mqtt.password`, the API key), MQTT 3.1.1, clean session, keep-alive 60 s, auto-reconnect disabled so STEP 9 controls backoff.

@@ -99,7 +99,7 @@ typedef struct
 {
     char *host;
     int port;
-    char *ca_pem;                  /* written to the private CA file, then freed */
+    char *ca_pem;                  /* written to the private CA file */
     char *username;
     char *password;                /* the API key: never logged */
     char *telemetry_topic;
@@ -568,27 +568,36 @@ static void remove_ca_file(void)
     ca_file_path[0] = '\0';
 }
 
-static void write_private_ca_file(void)
+static bool write_private_ca_file(void)
 {
-    if (OpenSSL_version_num() < 0x30000000L) fail_configuration("OpenSSL 3.0 or newer is required (TLS 1.2 minimum)");
-
     const char *directory = getenv("TMPDIR");
     if (directory == NULL || directory[0] == '\0') directory = "/tmp";
     int written = snprintf(ca_file_path, sizeof ca_file_path, "%s/scadalgeria-ca-XXXXXX", directory);
     if (written < 0 || (size_t)written >= sizeof ca_file_path) fail_configuration("TMPDIR path is too long");
 
     int descriptor = mkstemp(ca_file_path);            /* created with mode 0600 */
-    if (descriptor < 0) { ca_file_path[0] = '\0'; perror("mkstemp"); exit(2); }
-    atexit(remove_ca_file);
+    if (descriptor < 0) { ca_file_path[0] = '\0'; perror("mkstemp"); return false; }
 
     size_t length = strlen(configuration.ca_pem);
     bool ok = fchmod(descriptor, S_IRUSR | S_IWUSR) == 0
         && write(descriptor, configuration.ca_pem, length) == (ssize_t)length;
     ok = close(descriptor) == 0 && ok;
-    if (!ok) { perror("write CA file"); exit(2); }
+    if (!ok) { perror("write CA file"); remove_ca_file(); }
+    return ok;
+}
 
-    free(configuration.ca_pem);
-    configuration.ca_pem = NULL;
+static void initialize_ca_file(void)
+{
+    if (OpenSSL_version_num() < 0x30000000L) fail_configuration("OpenSSL 3.0 or newer is required (TLS 1.2 minimum)");
+    atexit(remove_ca_file);
+    if (!write_private_ca_file()) exit(2);
+}
+
+/* Paho reads the file again at every connect, and a system that cleans /tmp can
+ * delete it while a long session is open. */
+static bool ensure_ca_file(void)
+{
+    return (ca_file_path[0] != '\0' && access(ca_file_path, R_OK) == 0) || write_private_ca_file();
 }
 
 static int print_tls_error(const char *text, size_t length, void *context)
@@ -1073,6 +1082,8 @@ static void request_stop(int signal_number)
 
 static session_outcome_t open_session(void)
 {
+    if (!ensure_ca_file()) return SESSION_RETRY;
+
     MQTTClient_SSLOptions tls = MQTTClient_SSLOptions_initializer;
     tls.trustStore = ca_file_path;          /* only the copied CA is trusted */
     tls.enableServerCertAuth = 1;           /* verify the certificate chain */
@@ -1161,7 +1172,7 @@ int main(void)
     create_client_id();
     initialize_digital_io();
     initialize_result_cache();
-    write_private_ca_file();
+    initialize_ca_file();
     create_mqtt_client();
     initialize_token_bucket();
 

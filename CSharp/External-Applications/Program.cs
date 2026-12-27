@@ -271,7 +271,10 @@ void RememberResult(CommandResult result)
 // There is no plaintext fallback and no "insecure" switch.
 // ============================================================================
 
-using var caCertificate = X509Certificate2.CreateFromPem(config.CaCertificatePem);
+var caCertificates = new X509Certificate2Collection(); // the copied PEM can hold several CA certificates: trust all of them
+caCertificates.ImportFromPem(config.CaCertificatePem);
+if (caCertificates.Count == 0)
+    throw new InvalidOperationException("The copied CA certificate cannot be parsed");
 
 bool ValidateBrokerCertificate(MqttClientCertificateValidationEventArgs args)
 {
@@ -282,7 +285,7 @@ bool ValidateBrokerCertificate(MqttClientCertificateValidationEventArgs args)
 
     using var chain = new X509Chain();
     chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-    chain.ChainPolicy.CustomTrustStore.Add(caCertificate);
+    chain.ChainPolicy.CustomTrustStore.AddRange(caCertificates);
     chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
     if (args.Chain is not null)
         foreach (var element in args.Chain.ChainElements)
@@ -623,9 +626,13 @@ mqttClient.DisconnectedAsync += eventArgs =>
 // Returns null when the session is ready, otherwise whether to retry.
 async Task<bool?> ConnectSessionAsync(CancellationToken cancellationToken)
 {
+    // MQTTnet ignores WithTimeout when the caller passes a token, so the limit must be in the token.
+    // Without it a link that dies before CONNACK stops the client for good.
+    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    deadline.CancelAfter(TimeSpan.FromSeconds(30));
     try
     {
-        var connack = await mqttClient.ConnectAsync(mqttOptions, cancellationToken);
+        var connack = await mqttClient.ConnectAsync(mqttOptions, deadline.Token);
         if (connack.ResultCode != MqttClientConnectResultCode.Success)
         {
             Console.Error.WriteLine($"MQTT CONNECT rejected: {connack.ResultCode}");
@@ -639,7 +646,7 @@ async Task<bool?> ConnectSessionAsync(CancellationToken cancellationToken)
         }
 
         Console.WriteLine($"MQTTS connected as {clientId}; subscribing to commands");
-        var suback = await mqttClient.SubscribeAsync(commandSubscription, cancellationToken);
+        var suback = await mqttClient.SubscribeAsync(commandSubscription, deadline.Token);
         if (suback.Items.Count != 1 || suback.Items.First().ResultCode != MqttClientSubscribeResultCode.GrantedQoS1)
         {
             Console.Error.WriteLine("Command subscription refused (does the API key have the 'Read commands' scope?)");
@@ -653,6 +660,10 @@ async Task<bool?> ConnectSessionAsync(CancellationToken cancellationToken)
     catch (Exception error) when (!cancellationToken.IsCancellationRequested)
     {
         Console.Error.WriteLine($"Connect failed: {error.GetBaseException().Message}");
+        // The broker can accept CONNECT and then miss the subscription. Close that session, or the main
+        // loop would send telemetry without ever receiving commands.
+        try { await mqttClient.DisconnectAsync(); }
+        catch (Exception) { /* already closed; the retry opens a new session */ }
         return true;
     }
 }
@@ -673,6 +684,7 @@ var backoffSeconds = 1.0;
 int? lastSentValue = null;
 var nextHeartbeat = 0L;
 var pending = false;
+var hadSession = false;
 
 try
 {
@@ -681,7 +693,10 @@ try
         if (!mqttClient.IsConnected)
         {
             lastSentValue = null; // re-send after every new session
-            var retry = await ConnectSessionAsync(stopping.Token);
+            // A lost session first waits like a failed attempt, so that many devices do not
+            // reconnect at the same moment.
+            var retry = hadSession ? true : await ConnectSessionAsync(stopping.Token);
+            hadSession = false;
             if (retry == false)
             {
                 Environment.ExitCode = 1; // tells a service manager that the client failed
@@ -696,6 +711,7 @@ try
                 continue;
             }
             backoffSeconds = 1.0;
+            hadSession = true;
         }
 
         var inputValue = ReadDigitalInput();

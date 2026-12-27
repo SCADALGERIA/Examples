@@ -97,8 +97,8 @@ static const char *LogTag = "scadalgeria";
 // The file contains the API key, so keep it private: never commit, log or
 // share it.
 //
-// The file contains the broker CA as PEM (~2 KB), so the file buffer and the
-// CA buffer below are sized for it.
+// The file contains the broker CA as PEM (about 6 KB, three certificates). The
+// CA is kept in one heap copy of its exact size, so it has no fixed limit here.
 // ============================================================================
 
 namespace ScadaConfig {
@@ -112,7 +112,7 @@ constexpr std::string_view InputTag = "di.input1";
 constexpr std::string_view OutputTag = "do.output1";
 
 char mqttUri[300]{};             // "mqtts://<host>:<port>"
-char caCertificatePem[4096]{};   // ESP-MQTT keeps a pointer: must stay alive
+const char *caCertificatePem{};  // heap copy; ESP-MQTT keeps the pointer: never freed
 char mqttUsername[384]{};
 char telemetryTopic[256]{};
 char commandsTopic[256]{};
@@ -281,7 +281,11 @@ static void LoadConfiguration()
         ESP_LOGE(LogTag, "Copied configuration field 'host' is longer than this example allows");
         StopForever();
     }
-    CopyText(caCertificatePem, caPem, "caCertificatePem");
+    caCertificatePem = strdup(caPem);
+    if (caCertificatePem == nullptr) {
+        ESP_LOGE(LogTag, "Not enough memory for the CA certificates");
+        StopForever();
+    }
     CopyText(mqttUsername, RequireText(broker, "username"), "username");
     CopyText(mqttPassword, RequirePassword(broker), "password");
     CopyText(telemetryTopic, RequireText(topics, "telemetry"), "telemetry");

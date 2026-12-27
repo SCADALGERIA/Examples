@@ -333,8 +333,11 @@ public final class Main {
     private static SSLContext createTlsContext(String caPem) throws Exception {
         KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
         trustStore.load(null, null);
-        trustStore.setCertificateEntry("scadalgeria-ca", CertificateFactory.getInstance("X.509")
-            .generateCertificate(new ByteArrayInputStream(caPem.getBytes(StandardCharsets.US_ASCII))));
+        int count = 0; // the copied PEM can hold several CA certificates: trust all of them
+        for (var certificate : CertificateFactory.getInstance("X.509")
+            .generateCertificates(new ByteArrayInputStream(caPem.getBytes(StandardCharsets.US_ASCII))))
+            trustStore.setCertificateEntry("scadalgeria-ca-" + ++count, certificate);
+        if (count == 0) throw new IllegalStateException("The copied CA certificate cannot be parsed");
 
         TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         trust.init(trustStore);
@@ -645,7 +648,9 @@ public final class Main {
 
     private static SessionOutcome connectSession() {
         try {
-            mqttClient.connect(connectOptions).waitForCompletion();
+            // The connection timeout covers TCP and TLS only; without a limit here a link that dies
+            // before CONNACK stops the client for good.
+            mqttClient.connect(connectOptions).waitForCompletion(30_000);
         } catch (MqttException error) {
             Throwable reason = error.getCause() != null ? error.getCause() : error;
             System.err.println("MQTT CONNECT failed (" + error.getReasonCode() + "): " + reason.getMessage());
@@ -653,6 +658,12 @@ public final class Main {
             if (code == MqttException.REASON_CODE_FAILED_AUTHENTICATION || code == MqttException.REASON_CODE_NOT_AUTHORIZED) {
                 System.err.println("Check the API key in the configuration file (download it again if it was replaced), its scopes and its connection");
                 return SessionOutcome.STOP;
+            }
+            if (code == MqttException.REASON_CODE_CLIENT_TIMEOUT) {
+                try {
+                    mqttClient.disconnectForcibly(0, 1_000); // otherwise every later connect is refused as "in progress"
+                } catch (MqttException ignored) { // already closed
+                }
             }
             return SessionOutcome.RETRY;
         }
@@ -709,12 +720,16 @@ public final class Main {
         long nextHeartbeat = System.nanoTime();
         boolean pending = false;
         boolean permanentFailure = false;
+        boolean hadSession = false;
 
         try {
             while (!stopRequested) {
                 if (!mqttClient.isConnected()) {
                     lastSentValue = -1; // re-send after every new session
-                    SessionOutcome outcome = connectSession();
+                    // A lost session first waits like a failed attempt, so that many devices do not
+                    // reconnect at the same moment.
+                    SessionOutcome outcome = hadSession ? SessionOutcome.RETRY : connectSession();
+                    hadSession = false;
                     if (outcome == SessionOutcome.STOP) {
                         permanentFailure = true;
                         break;
@@ -731,6 +746,7 @@ public final class Main {
                         continue;
                     }
                     backoffSeconds = 1.0;
+                    hadSession = true;
                 }
 
                 int inputValue = readDigitalInput();

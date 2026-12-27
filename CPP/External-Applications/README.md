@@ -96,7 +96,7 @@ Command rejected: Command expired
 
 ### Trust anchor file
 
-Paho MQTT C++ (through Paho C) only accepts the CA as a **file path** (`ssl_options::trust_store`). The snippet therefore writes the copied `caCertificatePem` once at startup to a private temporary file (`$TMPDIR/scadalgeria-ca-XXXXXX`, created by `mkstemp` with mode `0600`, owned by the RAII `PrivateCaFile`) and deletes it at exit (normal exit, `SIGINT`, `SIGTERM`, or an exception). A `SIGKILL` or power loss can leave that file behind; it holds only the public CA certificate, never the API key. Because a trust store is given, Paho does not load the system CA store, so only the copied CA is trusted.
+Paho MQTT C++ (through Paho C) only accepts the CA as a **file path** (`ssl_options::trust_store`). The snippet therefore writes the copied `caCertificatePem` at startup to a private temporary file (`$TMPDIR/scadalgeria-ca-XXXXXX`, created by `mkstemp` with mode `0600`, owned by the RAII `PrivateCaFile`) and deletes it at exit (normal exit, `SIGINT`, `SIGTERM`, or an exception). If the system cleans `/tmp` while the client runs, the file is written again before the next connect. A `SIGKILL` or power loss can leave that file behind; it holds only the public CA certificate, never the API key. Because a trust store is given, Paho does not load the system CA store, so only the copied CA is trusted.
 
 ### Allocation profile
 
@@ -123,7 +123,7 @@ json.find(key), json.value(key, default), json.is_number_integer()
 
 mqtt::client(serverURI /* "ssl://host:port" */, clientId, mqtt::create_options(MQTTVERSION_3_1_1))
 mqtt::ssl_options_builder().trust_store(path).enable_server_cert_auth(true).verify(true)
-    .ssl_version(MQTT_SSL_VERSION_TLS_1_2).error_handler(cb).finalize()
+    .ssl_version(MQTT_SSL_VERSION_TLS_1_2).finalize()   // no error_handler: 1.7.0 crashes on a TLS failure
 mqtt::connect_options_builder().mqtt_version(MQTTVERSION_3_1_1).clean_session(true)
     .keep_alive_interval(60s).connect_timeout(15s).user_name(username).password(password).ssl(tls).finalize()
 client.connect(options)                      // throws mqtt::exception; get_return_code() = CONNACK code
@@ -131,7 +131,7 @@ client.subscribe(topic, 1) -> subscribe_response; get_reason_codes()[0] == Reaso
                                              // a 0x80 SUBACK throws with get_return_code() == MQTT_BAD_SUBSCRIBE
 client.publish(string_ref topic, const void *payload, size_t n, int qos, bool retained)  // waits for PUBACK
 client.try_consume_message_for(&message, 50ms) -> bool   // empty message = connection lost
-client.is_connected(), client.disconnect(), client.set_timeout(10s)
+client.is_connected(), client.disconnect(), client.set_timeout(20s)   // longer than connect_timeout
 
 int RAND_bytes(unsigned char *buf, int num);
 unsigned long OpenSSL_version_num(void);

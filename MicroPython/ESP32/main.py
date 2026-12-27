@@ -73,7 +73,7 @@ from umqtt.simple import MQTTClient, MQTTException
 #
 # The file contains the API key, so keep it private: never commit, log or share it.
 #
-# The JSON holds the CA certificate PEM (~2 KB). It is parsed once at boot,
+# The JSON holds the CA PEM (about 6 KB). It is parsed once at boot,
 # only the needed fields are kept, and the document is released afterwards.
 # ============================================================================
 
@@ -173,7 +173,8 @@ MQTT_PORT = CONFIG["port"]
 TELEMETRY_TOPIC = CONFIG["telemetry_topic"]
 COMMANDS_TOPIC = CONFIG["commands_topic"]
 RESULTS_TOPIC = CONFIG["results_topic"]
-HEARTBEAT_INTERVAL_MS = CONFIG["heartbeat_seconds"] * 500  # heartbeatTimeoutSeconds / 2
+# heartbeatTimeoutSeconds / 2, at most one day: ticks_add() only reaches about 6 days.
+HEARTBEAT_INTERVAL_MS = min(CONFIG["heartbeat_seconds"] * 500, 24 * 3600 * 1000)
 gc.collect()
 
 
@@ -281,6 +282,10 @@ KEEPALIVE_SECONDS = 60
 PING_INTERVAL_MS = KEEPALIVE_SECONDS * 500
 CONNECT_TIMEOUT_SECONDS = 20
 NTP_VALID_AFTER_YEAR = 2025
+CLOCK_SYNC_SECONDS = 6 * 3600  # the crystal drifts; the platform accepts at most 60 s of error
+CLOCK_RETRY_SECONDS = 300      # after a failed NTP request
+
+next_clock_sync = 0
 
 tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 tls_context.verify_mode = ssl.CERT_REQUIRED
@@ -299,6 +304,18 @@ mqtt_client = MQTTClient(
 )
 
 
+def sync_clock():
+    """Set the clock from NTP. A failure is only printed: a healthy session goes on."""
+    global next_clock_sync
+    interval = CLOCK_SYNC_SECONDS
+    try:
+        ntptime.settime()
+    except Exception as error:
+        print("NTP sync failed:", error)
+        interval = CLOCK_RETRY_SECONDS
+    next_clock_sync = time.time() + interval
+
+
 def wait_for_network_and_clock():
     """TLS validation, sequence numbers and command expiry need UTC time."""
     wlan = network.WLAN(network.STA_IF)
@@ -306,10 +323,7 @@ def wait_for_network_and_clock():
         print("Waiting for Wi-Fi (connect it in boot.py)...")
         time.sleep(1)
     while True:
-        try:
-            ntptime.settime()
-        except Exception as error:
-            print("NTP sync failed:", error)
+        sync_clock()
         if time.gmtime()[0] >= NTP_VALID_AFTER_YEAR:
             return
         time.sleep(2)
@@ -566,7 +580,7 @@ bucket_updated_ms = time.ticks_ms()
 def take_telemetry_token():
     global bucket_milli_tokens, bucket_updated_ms
     now = time.ticks_ms()
-    elapsed = time.ticks_diff(now, bucket_updated_ms)
+    elapsed = max(0, time.ticks_diff(now, bucket_updated_ms))  # negative after about 6 days without a call
     bucket_updated_ms = now
     bucket_milli_tokens = min(BUCKET_CAPACITY_MILLI, bucket_milli_tokens + elapsed * BUCKET_REFILL_MILLI_PER_MS)
     if bucket_milli_tokens >= 1000:
@@ -575,7 +589,15 @@ def take_telemetry_token():
     return False
 
 
+def prepare_packet_id():
+    # umqtt.simple counts its 16-bit packet id without wrapping. After 65535 it waits for an
+    # acknowledgement that never matches, and no later session works until a reboot.
+    if mqtt_client.pid >= 65535:
+        mqtt_client.pid = 0
+
+
 def publish_digital_input(value):
+    prepare_packet_id()
     mqtt_client.publish(TELEMETRY_TOPIC, encode_telemetry(value), retain=False, qos=1)
     print("Telemetry sent: %s=%d" % (INPUT_TAG_ADDRESS, value))
 
@@ -655,6 +677,7 @@ def handle_command(payload):
             slot = remember_result(command_id, message.encode(), 0)
 
     # OSError from publish propagates: the main loop reconnects.
+    prepare_packet_id()
     mqtt_client.publish(RESULTS_TOPIC, encode_result(slot), retain=False, qos=1)
 
 
@@ -710,6 +733,7 @@ def open_session():
             raise PermanentFailure("MQTT CONNECT rejected (%d): check the API key in the configuration file (download it again if it was replaced), its scopes and its connection" % code)
         raise OSError("MQTT CONNECT rejected (%s)" % code)
     print("MQTTS connected as", CLIENT_ID.decode(), "; subscribing to commands")
+    prepare_packet_id()
     try:
         mqtt_client.subscribe(COMMANDS_TOPIC, qos=1)
     except MQTTException:
@@ -725,6 +749,8 @@ def serve_session():
     while True:
         mqtt_client.check_msg()  # returns at once when nothing is waiting
         process_inbox()
+        if time.time() >= next_clock_sync:
+            sync_clock()
 
         value = read_digital_input()
         now = time.ticks_ms()

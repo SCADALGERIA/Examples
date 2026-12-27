@@ -51,6 +51,7 @@ use rumqttc::{
     Event,
     Incoming,
     MqttOptions,
+    NetworkOptions,
     QoS,
     RecvTimeoutError,
     SubscribeReasonCode,
@@ -746,6 +747,9 @@ fn main() -> Result<(), AnyError> {
 
     let options = build_mqtt_options(&config, &client_id);
     let (client, mut connection) = Client::new(options, 16);
+    let mut network = NetworkOptions::new();
+    network.set_connection_timeout(15); // TCP + TLS + CONNACK; the default of 5 s is short for a slow link
+    connection.eventloop.set_network_options(network);
 
     let mut telemetry = TelemetryState {
         bucket: TokenBucket::new(config.burst_capacity, config.batches_per_second),

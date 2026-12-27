@@ -1113,22 +1113,29 @@ func run() error {
 		default:
 		}
 
-		if err := openSession(client, clientID); err != nil {
-			if errors.Is(err, errPermanent) {
-				return err
+		err := openSession(client, clientID)
+		if errors.Is(err, errPermanent) {
+			return err
+		}
+		if err != nil {
+			fmt.Println("Connect failed:", err)
+		} else {
+			delay = time.Second
+			runTelemetry(ctx, client, &bucket, connectionLost)
+			if ctx.Err() != nil {
+				break
 			}
-			wait := delay + time.Duration(mathrand.Int64N(int64(delay/2)+1))
-			fmt.Printf("Connect failed: %v; retrying in %.0f s\n", err, wait.Seconds())
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			}
-			delay = min(delay*2, 60*time.Second)
-			continue
 		}
 
-		delay = time.Second
-		runTelemetry(ctx, client, &bucket, connectionLost)
+		// A lost session waits like a failed attempt, so that many devices do not
+		// reconnect at the same moment. A stop signal ends the wait at once.
+		wait := delay + time.Duration(mathrand.Int64N(int64(delay/2)+1))
+		fmt.Printf("Retrying in %.0f s\n", wait.Seconds())
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+		delay = min(delay*2, 60*time.Second)
 	}
 
 	sessionReady.Store(false)

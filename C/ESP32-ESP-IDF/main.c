@@ -95,8 +95,8 @@ static void stop_forever(void)
 // The file contains the API key, so keep it private: never commit, log or
 // share it.
 //
-// The file contains the broker CA as PEM (~2 KB), so the file buffer and the
-// CA buffer below are sized for it.
+// The file contains the broker CA as PEM (about 6 KB, three certificates). The
+// CA is kept in one heap copy of its exact size, so it has no fixed limit here.
 // ============================================================================
 
 #define CONFIG_FILE_PATH       "/spiffs/scadalgeria-firmware.json"
@@ -108,7 +108,7 @@ static void stop_forever(void)
 #define OUTPUT_TAG_ADDRESS "do.output1"
 
 static char mqtt_uri[300];            // "mqtts://<host>:<port>"
-static char ca_certificate_pem[4096]; // ESP-MQTT keeps a pointer: must stay alive
+static const char *ca_certificate_pem; // heap copy; ESP-MQTT keeps the pointer: never freed
 static char mqtt_username[384];
 static char telemetry_topic[256];
 static char commands_topic[256];
@@ -118,7 +118,7 @@ static char client_id[23];            // "scada-" + 16 hex + NUL
 
 static uint32_t batches_per_second;
 static uint32_t burst_capacity;
-static uint32_t heartbeat_interval_ms;
+static uint64_t heartbeat_interval_ms;
 
 static const char *require_text(const cJSON *parent, const char *key)
 {
@@ -274,7 +274,11 @@ static void load_configuration(void)
         ESP_LOGE(TAG, "Copied configuration field 'host' is longer than this example allows");
         stop_forever();
     }
-    copy_text(ca_certificate_pem, sizeof(ca_certificate_pem), ca_pem, "caCertificatePem");
+    ca_certificate_pem = strdup(ca_pem);
+    if (ca_certificate_pem == NULL) {
+        ESP_LOGE(TAG, "Not enough memory for the CA certificates");
+        stop_forever();
+    }
     copy_text(mqtt_username, sizeof(mqtt_username), require_text(broker, "username"), "username");
     copy_text(mqtt_password, sizeof(mqtt_password), require_password(broker), "password");
     copy_text(telemetry_topic, sizeof(telemetry_topic), require_text(topics, "telemetry"), "telemetry");
@@ -284,7 +288,7 @@ static void load_configuration(void)
     batches_per_second = require_positive_int(policy, "sustainedBatchesPerSecond");
     burst_capacity = require_positive_int(policy, "burstCapacity");
     (void)require_positive_int(policy, "maxOrdinaryFramesPerBatch"); // one frame per batch here
-    heartbeat_interval_ms = require_positive_int(policy, "heartbeatTimeoutSeconds") * 1000U / 2U;
+    heartbeat_interval_ms = (uint64_t)require_positive_int(policy, "heartbeatTimeoutSeconds") * 500U;
 
     cJSON_Delete(document);
 }

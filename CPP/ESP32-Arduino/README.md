@@ -54,7 +54,7 @@ ScadalgeriaDevice/
 5. Bring Wi-Fi up before the client starts. For a bench test add `WiFi.begin("<ssid>", "<password>");` as the first line of `setup()` (the snippet waits for `WL_CONNECTED`, then for SNTP).
 6. Upload `main.cpp`, open the serial monitor at 115200 baud and look for `Session ready: telemetry and commands enabled`.
 
-The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (~2 KB): ArduinoJson parses the document once at startup on the heap (freed right after), and the CA is copied into a 4 KB static buffer that `WiFiClientSecure` keeps pointing to:
+The copied JSON looks like this (`sourceAddress` only appears when set). It carries the broker CA as PEM (about 6 KB, three certificates): ArduinoJson parses the document once at startup on the heap (freed right after), and the CA is kept in one heap copy of its exact size that `WiFiClientSecure` keeps pointing to:
 
 ```json
 {
@@ -117,7 +117,7 @@ Command rejected: Command expired
 ## 🧩 Source walkthrough
 
 1. **Imports** — Arduino-ESP32 core (WiFi, WiFiClientSecure, LittleFS), ArduinoMqttClient, ArduinoJson; no MessagePack library.
-2. **Configuration file** — validate the v4 JSON once (schema, port ≠ 1883, CA present, the two tags); the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host, port, CA, username, API key, three topics and the policy numbers are kept, in static buffers; create `scada-<16 hex>` as ClientId.
+2. **Configuration file** — validate the v4 JSON once (schema, port ≠ 1883, CA present, the two tags); the API key is `mqtt.password`, which must be 1 to 512 characters with no line breaks. Only host, port, CA, username, API key, three topics and the policy numbers are kept, in static buffers (the CA: one heap copy of its exact size); create `scada-<16 hex>` as ClientId.
 3. **Local digital I/O** — GPIO4 `INPUT_PULLUP` (active-low), GPIO18 output, LOW at boot.
 4. **Sequence + result cache** — `seq = max(lastSeq + 1, unixMs)`, no flash writes; 64-entry command-result cache: fixed ring + 128-slot open-addressing index, O(1) lookup/insert/evict, no heap.
 5. **TLS + MQTT session** — `setCACert` (CA from memory; WiFiClientSecure then requires a valid chain and checks the host name), username + password (`mqtt.password`, the API key), MQTT 3.1.1, clean session, keep-alive 60 s.
@@ -146,7 +146,7 @@ LittleFS.begin(false); LittleFS.open("/scadalgeria-firmware.json", "r") -> File
 deserializeJson(JsonDocument&, File&) -> DeserializationError;  JsonObjectConst / JsonArrayConst
 configTime(0, 0, "pool.ntp.org"); time(nullptr)
 
-WiFiClientSecure::setCACert(const char *pem)            // pointer is kept: static buffer
+WiFiClientSecure::setCACert(const char *pem)            // pointer is kept: never freed
 WiFiClientSecure::lastError(char *buf, size_t size)
 MqttClient(Client &transport)
 MqttClient::setId(const char *) / setUsernamePassword(const char *, const char *) / setCleanSession(true)

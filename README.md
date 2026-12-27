@@ -123,7 +123,6 @@ A PUBACK only means the broker **received** a packet. Whether it was **accepted*
 | `TransmitTimestampUnixMs` more than 60 s from the platform clock | Acknowledged and discarded (keep the clock synchronized) |
 | `Sequence` not newer than one already accepted | Acknowledged and discarded |
 | Unreadable packet, wrong version, more than 1 MiB, or wrong topic | Connection closed, no PUBACK |
-| A `Sequence` reused with different bytes | Connection closed, no PUBACK |
 | Nothing accepted for `heartbeatTimeoutSeconds` | Connection shown as **Heartbeat timed out** until the next accepted packet |
 
 ### Commands
@@ -136,7 +135,7 @@ A PUBACK only means the broker **received** a packet. Whether it was **accepted*
 | Is offline until `Expiry` | Expired (never delivered) |
 | Replies after `Expiry` | Ignored |
 
-Until a result arrives, the same command is delivered again about every 30 s until it expires. Always answer a repeated `Id` with the **same** result, without acting twice. Command results are never rate limited.
+Until a result arrives, the same command is delivered again about every 30 s until it expires. Always answer a repeated `Id` with the **same** result, without acting twice. Command results are never rate limited. A result that reuses a `Sequence` with different bytes closes the connection with no PUBACK, so take a new `Sequence` for every packet.
 
 ## Choose an example
 

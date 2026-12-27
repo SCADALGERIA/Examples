@@ -102,8 +102,8 @@ Command rejected: Command expired
 ## 🧩 Package APIs used
 
 ```csharp
-X509Certificate2.CreateFromPem(caPem)                                // CA from memory
-new X509Chain { ChainPolicy = { TrustMode = CustomRootTrust, CustomTrustStore = { ca } } }.Build(cert)
+new X509Certificate2Collection().ImportFromPem(caPem)                // CA from memory
+new X509Chain { ChainPolicy = { TrustMode = CustomRootTrust, CustomTrustStore = { ca... } } }.Build(cert)
 new MqttClientOptionsBuilder()
     .WithTcpServer(host, port)
     .WithTlsOptions(o => o.UseTls().WithTargetHost(host)

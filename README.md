@@ -15,9 +15,11 @@ Want to try a connection before writing code? Use the [Client Emulator](https://
 
 ## Prepare SCADALGERIA
 
-1. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/connections-dark.svg"><img src="docs/icons/connections-light.svg" width="20" height="20" align="absmiddle" alt="Connections"></picture> **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Add connection**: create the connection for this device.
+You need a workspace with an active subscription: a free Draft workspace cannot connect devices yet.
+
+1. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/connections-dark.svg"><img src="docs/icons/connections-light.svg" width="20" height="20" align="absmiddle" alt="Connections"></picture> **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Add connection**: create the connection for this device, or use the one your workspace already has.
 2. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/tag-dark.svg"><img src="docs/icons/tag-light.svg" width="20" height="20" align="absmiddle" alt="Tag"></picture> **Studio → Explorer →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **New tag**: create the tags the device publishes (**Input**) and receives (**Output**), each on this connection. The tag **Address** is the `address` the device uses on the wire.
-3. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/api-keys-dark.svg"><img src="docs/icons/api-keys-light.svg" width="20" height="20" align="absmiddle" alt="API keys"></picture> **Administration → Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Create API key**: choose the connection and tick **Send telemetry**, **Read commands** and **Acknowledge commands**.
+3. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/api-keys-dark.svg"><img src="docs/icons/api-keys-light.svg" width="20" height="20" align="absmiddle" alt="API keys"></picture> **Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Create API key**: choose the connection and turn on **Send telemetry**, **Read commands** and **Acknowledge commands**.
 4. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/copy-firmware-dark.svg"><img src="docs/icons/copy-firmware-light.svg" width="20" height="20" align="absmiddle" alt="Copy firmware configuration"></picture> **Studio → Connections →** select the connection **→ Copy firmware configuration →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/download-dark.svg"><img src="docs/icons/download-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Download JSON**. The file `scadalgeria-firmware.json` already contains the API key.
 
 > [!WARNING]
@@ -92,50 +94,51 @@ Want to try a connection before writing code? Use the [Client Emulator](https://
 | Boolean | `ValNum` 0 or 1 | `1` |
 | String | `ValStr` | `"Batch B-7"` |
 | DateTime | `ValStr`, ISO-8601 UTC | `"2026-12-21T10:00:00.000Z"` |
-| Json | `ValStr`, valid JSON text | `"{\"mode\":\"auto\"}"` |
+| Json | `ValStr`, JSON text of an object or array | `"{\"mode\":\"auto\"}"` |
 
 Quality: `192` Good, `64` Uncertain, `0` Bad. `TsUnixMs = 0` lets SCADALGERIA stamp the time it receives the value.
 
 ## What SCADALGERIA does with each message
 
-A PUBACK only means the broker **received** a packet. Whether it was **accepted** is below. Every row is a final outcome; nothing else can happen.
+A PUBACK only means the broker **received** a packet. Whether it was **accepted** is below.
 
 ### Connecting
 
 | Situation | The device receives | Do this |
 |---|---|---|
 | Valid, active API key for this connection | CONNACK 0, then SUBACK QoS 1 for the commands topic | You are online |
-| Wrong API key (for example, it was replaced) | CONNACK 4 | Stop; download the configuration again |
-| Key unknown, revoked or expired, bound to another connection, IP not allowed, or connection disabled | CONNACK 5 | Stop; fix the key or connection |
+| The API key does not match the username in the file (the file was edited or damaged) | CONNACK 4 | Stop; download the configuration again |
+| Key deleted, replaced, revoked or expired, bound to another connection, IP not allowed, connection disabled, or no active subscription | CONNACK 5 | Stop; fix the key, connection or subscription, then download the configuration again |
 | ClientId empty or longer than 128 bytes, or CleanSession=false | CONNACK 2 | Stop; fix the client |
 | Not MQTT 3.1.1 | CONNACK 1 | Stop; use MQTT 3.1.1 |
 | Service busy, or a 60 s cooldown after a telemetry flood | CONNACK 3 | Retry with backoff |
-| Subscribing to any other topic, or the key lacks **Read commands** | SUBACK 0x80, connection closed | Stop; fix the topic or key |
+| Subscribing to any other topic, or the key lacks **Read commands** | Connection closed, normally before the SUBACK 0x80 arrives | Fix the topic or key: retrying cannot help |
 | Another client connects for the same connection | The older connection is closed | Run one client per connection |
 
 ### Telemetry
 
 | What the device publishes | Result |
 |---|---|
-| Valid batch, within the policy | Accepted; values stored; connection shown online |
+| Valid batch, within the policy | Accepted; the tags take the new values; connection shown as **Connected** |
 | Valid batch above the policy rate | Acknowledged and discarded. After 15 discarded batches in a row: connection closed and a 60 s cooldown |
-| Batch with an unknown address, wrong data type, both or neither value, bad quality, or too many frames | Acknowledged; the whole batch is discarded |
+| Batch with an unknown or repeated address, wrong data type, a value outside the tag's engineering range, a String over 8,192 characters, a Json over 64 KiB, both or neither value, bad quality, or too many frames | Acknowledged; the whole batch is discarded |
 | `TransmitTimestampUnixMs` more than 60 s from the platform clock | Acknowledged and discarded (keep the clock synchronized) |
-| `Sequence` not newer than one already accepted | Acknowledged and discarded |
-| Unreadable packet, wrong version, more than 1 MiB, or wrong topic | Connection closed, no PUBACK |
-| Nothing accepted for `heartbeatTimeoutSeconds` | Connection shown as **Heartbeat timed out** until the next accepted packet |
+| `Sequence` already used, or 64 or more below the highest one accepted | Acknowledged and discarded |
+| Unreadable packet, wrong version, more than 1 MiB, wrong topic, or a key without **Send telemetry** | Connection closed, no PUBACK |
+| Any packet while the service restarts | Connection closed, no PUBACK; send the newest values after reconnecting |
+| Nothing accepted for `heartbeatTimeoutSeconds` | Connection shown as **Offline** until the next accepted packet |
 
 ### Commands
 
 | What the device does | What SCADALGERIA shows |
 |---|---|
-| Replies `Success = true` | Succeeded; the tag takes the new value |
-| Replies `Success = false` with a reason | Failed; the reason is recorded |
-| Sends no result before the command's `Expiry` | Unknown (delivered, no reply) |
-| Is offline until `Expiry` | Expired (never delivered) |
+| Replies `Success = true` | **Equipment reported success**, or **Command confirmed** when the control has a feedback tag; the tag takes the new value |
+| Replies `Success = false` with a reason | **Command failed**; the reason is recorded |
+| Sends no result before the command's `Expiry` | **Command outcome not confirmed** (delivered, no reply) |
+| Is offline until `Expiry` | **Command outcome not confirmed** (never delivered) |
 | Replies after `Expiry` | Ignored |
 
-Until a result arrives, the same command is delivered again about every 30 s until it expires. Always answer a repeated `Id` with the **same** result, without acting twice. Command results are never rate limited. A result that reuses a `Sequence` with different bytes closes the connection with no PUBACK, so take a new `Sequence` for every packet.
+Until a result arrives, the same command is delivered again about every 30 s until it expires. Always answer a repeated `Id` with the **same** result, without acting twice. Command results are never rate limited, but the 60 s clock rule above applies to them too. The connection is closed with no PUBACK when a result reuses a `Sequence` with different bytes, when a second, different result is sent for the same `Id`, or when the key lacks **Acknowledge commands**. Take a new `Sequence` for every packet.
 
 ## Choose an example
 
